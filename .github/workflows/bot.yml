@@ -1,0 +1,121 @@
+# Runs the Telegram video-compressor bot on GitHub-hosted runners.
+#
+# How a "24/7" bot is expressed on Actions (runners are ephemeral):
+#   * `schedule` ticks every 5 minutes (GitHub's minimum granularity).
+#     A tick is skipped automatically while a previous session is running,
+#     so exactly one session is alive at a time.
+#   * Each session lives up to `timeout-minutes` (hard cap is 360) and then
+#     the next tick starts a fresh one. Messages sent while the bot is briefly
+#     offline (≤ ~6 min) stay queued at Telegram for 24 h and are delivered
+#     on the next session.
+#   * `workflow_dispatch` allows starting a session manually.
+#
+# Secrets (Settings -> Secrets and variables -> Actions):
+#   BOT_TOKEN          required
+#   TELEGRAM_API_ID    optional – together with TELEGRAM_API_HASH they enable
+#   TELEGRAM_API_HASH  the Local Bot API path (files up to 2 GB instead of 20 MB)
+
+name: Run Bot
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+# Telegram allows a single getUpdates consumer per bot: never two sessions.
+concurrency:
+  group: telegram-video-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    # Just under GitHub's 360-minute hard cap; the next tick resumes.
+    timeout-minutes: 350
+    env:
+      BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+      # Hosted runners have no GPU — skip hardware probing entirely.
+      HARDWARE_ENCODER: cpu
+      MAX_CONCURRENT_JOBS: 1
+      LOG_LEVEL: INFO
+      PYTHONUNBUFFERED: "1"
+      # Local Bot API (2 GB) activates once both my.telegram.org secrets exist.
+      HAS_LOCAL_API: ${{ secrets.TELEGRAM_API_ID != '' && secrets.TELEGRAM_API_HASH != '' }}
+    steps:
+      - name: Verify BOT_TOKEN is configured
+        run: |
+          if [ -z "$BOT_TOKEN" ]; then
+            echo "::error::BOT_TOKEN secret is missing. Add it at Settings -> Secrets and variables -> Actions -> New repository secret (name: BOT_TOKEN)."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # --- Local Bot API server (optional, enables files up to 2 GB) --------
+
+      - name: Restore Local Bot API binary
+        if: env.HAS_LOCAL_API == 'true'
+        id: cache-tbapi
+        uses: actions/cache@v4
+        with:
+          path: .tbapi-bin/telegram-bot-api
+          key: tbapi-${{ runner.os }}-v1
+
+      - name: Build Local Bot API binary
+        if: env.HAS_LOCAL_API == 'true' && steps.cache-tbapi.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake g++ gperf libssl-dev zlib1g-dev
+          git clone --depth 1 --recursive https://github.com/tdlib/telegram-bot-api.git "$RUNNER_TEMP/tbapi-src"
+          cmake -S "$RUNNER_TEMP/tbapi-src" -B "$RUNNER_TEMP/tbapi-src/build" -DCMAKE_BUILD_TYPE=Release
+          cmake --build "$RUNNER_TEMP/tbapi-src/build" -j"$(nproc)"
+          mkdir -p .tbapi-bin
+          cp "$RUNNER_TEMP/tbapi-src/build/telegram-bot-api" .tbapi-bin/
+
+      - name: Start Local Bot API server
+        if: env.HAS_LOCAL_API == 'true'
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tbapi-files"
+          nohup ./.tbapi-bin/telegram-bot-api \
+            --local \
+            --dir="$RUNNER_TEMP/tbapi-files" \
+            --http-port=8081 \
+            >> "$RUNNER_TEMP/tbapi.log" 2>&1 &
+          up=false
+          for _ in $(seq 1 60); do
+            if curl -s -o /dev/null http://127.0.0.1:8081/; then up=true; break; fi
+            sleep 1
+          done
+          if [ "$up" != "true" ]; then
+            echo "::error::Local Bot API server failed to start"
+            cat "$RUNNER_TEMP/tbapi.log" || true
+            exit 1
+          fi
+          echo "Local Bot API server is up"
+
+      # --- the bot itself ---------------------------------------------------
+
+      - name: Run bot (Local Bot API — files up to 2 GB)
+        if: env.HAS_LOCAL_API == 'true'
+        env:
+          BOT_API_MODE: local
+          BOT_API_BASE: http://127.0.0.1:8081
+        run: python -m compressor
+
+      - name: Run bot (official Bot API — files up to 20 MB)
+        if: env.HAS_LOCAL_API != 'true'
+        run: python -m compressor
