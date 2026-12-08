@@ -39,6 +39,15 @@ ALL_ENV_KEYS = (
 VALID_TOKEN = "123456789:AA" + "B" * 30
 
 
+@pytest.fixture(autouse=True)
+def _isolate_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make load_settings() ignore any real .env file present in the repo.
+
+    The developer's .env (with a live bot token) must never leak into tests.
+    """
+    monkeypatch.setattr("compressor.config.load_dotenv", lambda *args, **kwargs: None)
+
+
 @pytest.fixture
 def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Provide a minimal, valid environment for load_settings()."""
