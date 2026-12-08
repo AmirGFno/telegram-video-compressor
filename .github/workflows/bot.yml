@@ -1,14 +1,19 @@
 # Runs the Telegram video-compressor bot on GitHub-hosted runners.
 #
 # How a "24/7" bot is expressed on Actions (runners are ephemeral):
-#   * `schedule` ticks every 5 minutes (GitHub's minimum granularity).
-#     A tick is skipped automatically while a previous session is running,
-#     so exactly one session is alive at a time.
-#   * Each session lives up to `timeout-minutes` (hard cap is 360) and then
-#     the next tick starts a fresh one. Messages sent while the bot is briefly
-#     offline (≤ ~6 min) stay queued at Telegram for 24 h and are delivered
-#     on the next session.
-#   * `workflow_dispatch` allows starting a session manually.
+#   * Each session lives up to 300 minutes (GNU `timeout` ends it cleanly,
+#     well under GitHub's 360-minute hard cap) and then rotates.
+#   * Before exiting, every session dispatches the NEXT session with
+#     GITHUB_TOKEN (workflow_dispatch is explicitly exempt from GitHub's
+#     "no recursive runs" rule), so an unbroken relay chain of sessions
+#     keeps the bot online with only seconds between sessions.
+#     Messages sent while the bot is briefly offline stay queued at
+#     Telegram for 24 h and are delivered on the next session.
+#   * `schedule: */5` stays as a bootstrap/fallback: GitHub's own cron
+#     scheduler has been unreliable since ~Aug 2026 (runs hours late or
+#     dropped entirely), so the relay chain is the primary mechanism and
+#     cron only revives the chain if it ever breaks.
+#   * `workflow_dispatch` also allows starting a session manually.
 #
 # Secrets (Settings -> Secrets and variables -> Actions):
 #   BOT_TOKEN          required
@@ -29,11 +34,14 @@ concurrency:
 
 permissions:
   contents: read
+  # GITHUB_TOKEN needs this to dispatch the next session in the relay chain.
+  actions: write
 
 jobs:
   bot:
     runs-on: ubuntu-latest
-    # Just under GitHub's 360-minute hard cap; the next tick resumes.
+    # Hard backstop only; sessions normally rotate via `timeout` below,
+    # which leaves time for the relay step to run.
     timeout-minutes: 350
     env:
       BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
@@ -46,6 +54,7 @@ jobs:
       HAS_LOCAL_API: ${{ secrets.TELEGRAM_API_ID != '' && secrets.TELEGRAM_API_HASH != '' }}
     steps:
       - name: Verify BOT_TOKEN is configured
+        id: verify
         run: |
           if [ -z "$BOT_TOKEN" ]; then
             echo "::error::BOT_TOKEN secret is missing. Add it at Settings -> Secrets and variables -> Actions -> New repository secret (name: BOT_TOKEN)."
@@ -108,14 +117,47 @@ jobs:
           echo "Local Bot API server is up"
 
       # --- the bot itself ---------------------------------------------------
+      # `timeout` ends the session cleanly at 300 min so the relay step
+      # below always gets its turn; rc 124 (TERM) is a normal rotation.
 
       - name: Run bot (Local Bot API — files up to 2 GB)
         if: env.HAS_LOCAL_API == 'true'
         env:
           BOT_API_MODE: local
           BOT_API_BASE: http://127.0.0.1:8081
-        run: python -m compressor
+        run: |
+          rc=0
+          timeout --kill-after=30s 300m python -m compressor || rc=$?
+          if [ "$rc" -eq 124 ]; then
+            echo "Session time cap reached — rotating to the next session."
+            exit 0
+          fi
+          exit "$rc"
 
       - name: Run bot (official Bot API — files up to 20 MB)
         if: env.HAS_LOCAL_API != 'true'
-        run: python -m compressor
+        run: |
+          rc=0
+          timeout --kill-after=30s 300m python -m compressor || rc=$?
+          if [ "$rc" -eq 124 ]; then
+            echo "Session time cap reached — rotating to the next session."
+            exit 0
+          fi
+          exit "$rc"
+
+      # --- relay: keep the chain alive --------------------------------------
+      # Runs even when the bot step failed (crash) so the next session
+      # starts anyway; skipped when verify failed so a missing secret
+      # cannot create an infinite loop of failing runs.
+
+      - name: Dispatch the next session
+        if: always() && steps.verify.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          curl -fsS -X POST \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/bot.yml/dispatches" \
+            -d '{"ref":"main"}'
+          echo "Next session queued."
