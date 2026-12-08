@@ -36,13 +36,14 @@ def make_info(**overrides) -> VideoInfo:
     return VideoInfo(**defaults)
 
 
-def make_plan(info: VideoInfo, settings: Settings, encoder: Encoder = CPU):
+def make_plan(info: VideoInfo, settings: Settings, encoder: Encoder = CPU, **kwargs):
     return build_plan(
         info,
         settings,
         encoder,
         input_path="/tmp/input.mp4",
         output_path="/tmp/output.mp4",
+        **kwargs,
     )
 
 
@@ -258,3 +259,66 @@ def test_copy_mode_command_shape(settings: Settings) -> None:
     assert cmd[cmd.index("-c") + 1] == "copy"
     assert "-movflags" in cmd
     assert cmd[-1] == "/tmp/output.mp4"
+
+
+# ---------------------------------------------------------------------------
+# quality modes and user-chosen resolution
+# ---------------------------------------------------------------------------
+
+
+def test_lossless_mode_uses_low_crf(settings: Settings) -> None:
+    info = make_info(v_bitrate_kbps=8000)
+    plan = make_plan(info, settings, quality="lossless")
+    assert plan.mode == "transcode"
+    cmd = plan.command
+    assert cmd[cmd.index("-c:v") + 1] == "libx264"
+    assert cmd[cmd.index("-crf") + 1] == str(settings.crf_lossless)
+    assert "بدون افت کیفیت" in plan.description
+
+
+def test_lossless_forces_x264_even_on_gpu_encoders(settings: Settings) -> None:
+    plan = make_plan(make_info(v_bitrate_kbps=8000), settings, NVENC, quality="lossless")
+    cmd = plan.command
+    assert "h264_nvenc" not in cmd
+    assert cmd[cmd.index("-c:v") + 1] == "libx264"
+
+
+def test_lossless_keeps_high_bitrate_audio(settings: Settings) -> None:
+    info = make_info(v_bitrate_kbps=8000, a_bitrate_kbps=320)
+    standard = make_plan(info, settings)
+    lossless = make_plan(info, settings, quality="lossless")
+    assert standard.command[standard.command.index("-c:a") + 1] == "aac"
+    assert lossless.command[lossless.command.index("-c:a") + 1] == "copy"
+
+
+def test_requested_height_overrides_default_cap(settings: Settings) -> None:
+    # 1080p input: the default cap (720) would scale it down…
+    default_plan = make_plan(make_info(), settings)
+    assert "scale=-2:720" in default_plan.command[default_plan.command.index("-vf") + 1]
+
+    # …but the user explicitly chose to keep 1080p.
+    keep = make_plan(make_info(), settings, target_height=1080)
+    assert "-vf" not in keep.command
+    assert keep.target_height is None
+
+    down = make_plan(make_info(), settings, target_height=480)
+    assert down.command[down.command.index("-vf") + 1] == "scale=-2:480"
+    assert down.target_height == 480
+
+
+def test_native_height_allows_copy_even_above_default(settings: Settings) -> None:
+    # Compact 1080p: copying is perfect when the user asked for native height…
+    info = make_info(height=1080, width=1920, v_bitrate_kbps=1000)
+    native = make_plan(info, settings, target_height=1080)
+    assert native.mode == "copy"
+
+    # …while the default 720p target must re-encode to actually downscale.
+    default_plan = make_plan(info, settings)
+    assert default_plan.mode == "transcode"
+
+
+def test_never_upscales_a_smaller_video(settings: Settings) -> None:
+    info = make_info(width=640, height=480, v_bitrate_kbps=8000)
+    plan = make_plan(info, settings, target_height=1080)
+    assert "-vf" not in plan.command
+    assert plan.target_height is None

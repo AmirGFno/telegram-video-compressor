@@ -51,6 +51,7 @@ class Settings:
     max_fps: int
     x264_preset: str
     crf: int
+    crf_lossless: int
     nvenc_cq: int
     qsv_global_quality: int
     vaapi_qp: int
@@ -152,6 +153,7 @@ def load_settings() -> Settings:
         )
 
     crf = _env_int("CRF", 23, minimum=0, maximum=51)
+    crf_lossless = _env_int("CRF_LOSSLESS", 18, minimum=0, maximum=51)
     nvenc_cq = _env_int("NVENC_CQ", 25, minimum=0, maximum=51)
     qsv_global_quality = _env_int("QSV_GLOBAL_QUALITY", 26, minimum=1, maximum=51)
     vaapi_qp = _env_int("VAAPI_QP", 28, minimum=0, maximum=51)
@@ -192,6 +194,7 @@ def load_settings() -> Settings:
         max_fps=max_fps,
         x264_preset=x264_preset,
         crf=crf,
+        crf_lossless=crf_lossless,
         nvenc_cq=nvenc_cq,
         qsv_global_quality=qsv_global_quality,
         vaapi_qp=vaapi_qp,

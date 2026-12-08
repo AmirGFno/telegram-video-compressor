@@ -241,13 +241,14 @@ async def probe(path: str | Path, *, ffprobe: str = "ffprobe", timeout: float = 
 # ---------------------------------------------------------------------------
 
 
-def _can_copy(info: VideoInfo, settings: Settings) -> bool:
+def _can_copy(info: VideoInfo, settings: Settings, *, target_height: int) -> bool:
     """Decide whether a re-encode would actually help.
 
     When the source is already H.264/AAC, small enough and below the
     bitrate threshold, remuxing (stream copy) is near-instant and keeps the
     original quality — re-encoding would only waste time and possibly grow
-    the file.
+    the file.  ``target_height`` is the user's chosen (or default) output
+    height: a copy is only allowed when it already satisfies it.
     """
     if not info.has_video:
         return False
@@ -255,7 +256,7 @@ def _can_copy(info: VideoInfo, settings: Settings) -> bool:
         return False
     if info.a_codec not in (None, "aac", "mp3"):
         return False
-    if info.height > settings.max_height:
+    if info.height > target_height:
         return False
     if info.fps is not None and info.fps > settings.max_fps + 0.5:
         return False
@@ -271,16 +272,27 @@ def build_plan(
     *,
     input_path: str | Path,
     output_path: str | Path,
+    quality: str = "standard",
+    target_height: int | None = None,
 ) -> Plan:
-    """Build the full ffmpeg command for this input."""
+    """Build the full ffmpeg command for this input.
+
+    :param quality: ``"standard"`` (CRF 23-style, the encoder's usual
+        quality) or ``"lossless"`` (visually lossless: x264 at
+        ``CRF_LOSSLESS``, guaranteed to never degrade quality).
+    :param target_height: maximum output height chosen by the user;
+        ``None`` falls back to ``settings.max_height``.  The video is only
+        scaled when it is larger — never upscaled.
+    """
     input_path = str(input_path)
     output_path = str(output_path)
+    effective_height = target_height or settings.max_height
 
     head = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
     maps = ["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
     mux = ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]
 
-    if _can_copy(info, settings):
+    if _can_copy(info, settings, target_height=effective_height):
         command = (
             [settings.ffmpeg_path]
             + head
@@ -299,10 +311,10 @@ def build_plan(
 
     # --- video filters -----------------------------------------------------
     filters: list[str] = []
-    target_height: int | None = None
-    if info.height > settings.max_height:
-        filters.append(f"scale=-2:{settings.max_height}")
-        target_height = settings.max_height
+    scaled_to: int | None = None
+    if info.height > effective_height:
+        filters.append(f"scale=-2:{effective_height}")
+        scaled_to = effective_height
     if info.fps is not None and info.fps > settings.max_fps + 0.5:
         filters.append(f"fps={settings.max_fps}")
 
@@ -313,7 +325,21 @@ def build_plan(
         filters += ["format=nv12", "hwupload"]
 
     # --- rate control per encoder -----------------------------------------
-    if encoder.key == "cpu":
+    if quality == "lossless":
+        # The "no quality loss" promise outranks speed: always x264 with a
+        # visually-lossless CRF, whatever GPU would have been used otherwise.
+        video_args = [
+            "-c:v",
+            "libx264",
+            "-preset",
+            settings.x264_preset,
+            "-crf",
+            str(settings.crf_lossless),
+            "-pix_fmt",
+            "yuv420p",
+        ]
+        quality_label = f"x264 (بدون افت کیفیت) — CRF {settings.crf_lossless}"
+    elif encoder.key == "cpu":
         video_args = [
             "-c:v",
             "libx264",
@@ -324,7 +350,7 @@ def build_plan(
             "-pix_fmt",
             "yuv420p",
         ]
-        quality = f"CRF {settings.crf}"
+        quality_label = f"CRF {settings.crf}"
     elif encoder.key == "nvenc":
         # -b:v 0 + -cq selects NVENC's VBR-quality mode.
         video_args = [
@@ -339,7 +365,7 @@ def build_plan(
             "-pix_fmt",
             "yuv420p",
         ]
-        quality = f"کیفیت {settings.nvenc_cq}"
+        quality_label = f"کیفیت {settings.nvenc_cq}"
     elif encoder.key == "qsv":
         # -b:v 0 + -global_quality selects Intel's ICQ mode.
         video_args = [
@@ -352,16 +378,16 @@ def build_plan(
             "-pix_fmt",
             "yuv420p",
         ]
-        quality = f"کیفیت {settings.qsv_global_quality}"
+        quality_label = f"کیفیت {settings.qsv_global_quality}"
     else:  # vaapi
         video_args = ["-c:v", "h264_vaapi", "-qp", str(settings.vaapi_qp)]
-        quality = f"کیفیت {settings.vaapi_qp}"
+        quality_label = f"کیفیت {settings.vaapi_qp}"
 
     # --- audio --------------------------------------------------------------
     if info.a_codec is None:
         audio_args = ["-an"]
     elif info.a_codec in ("aac", "mp3") and (
-        info.a_bitrate_kbps is None or info.a_bitrate_kbps <= 192
+        quality == "lossless" or info.a_bitrate_kbps is None or info.a_bitrate_kbps <= 192
     ):
         audio_args = ["-c:a", "copy"]
     else:
@@ -372,11 +398,12 @@ def build_plan(
         command += ["-vf", ",".join(filters)]
     command += video_args + audio_args + mux + [output_path]
 
+    description = quality_label if quality == "lossless" else f"{encoder.label} — {quality_label}"
     return Plan(
         mode="transcode",
         command=command,
-        description=f"{encoder.label} — {quality}",
-        target_height=target_height,
+        description=description,
+        target_height=scaled_to,
     )
 
 
