@@ -1,0 +1,5 @@
+# aiogram 3.33+ crashes at import time on Python 3.11 (pydantic `FailFast`
+# metadata is unhashable in `typing` unions). 3.30–3.32 are verified working
+# on both Python 3.11 and 3.12.
+aiogram>=3.30,<3.33
+python-dotenv>=1.0

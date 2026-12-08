@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Environment / secrets
+.env
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local Bot API server (built by scripts/run_local_bot_api.sh)
+third_party/
+.local-bot-api/
+
+# Generated media
+*.mp4
+*.mkv
+*.mov
+*.webm
+!tests/fixtures/*.mp4
