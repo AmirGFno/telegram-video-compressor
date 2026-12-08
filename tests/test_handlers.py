@@ -257,7 +257,7 @@ def test_resolution_menu_is_capped_at_native(settings: Settings) -> None:
 
     async def scenario() -> None:
         await dp.feed_update(bot=bot, update=_update(1, message=_video_message(height=1080)))
-        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:lossless", 2))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:standard", 2))
 
     asyncio.run(scenario())
     edits = _edits(session)
@@ -295,7 +295,7 @@ def test_resolution_choice_submits_job_with_user_options(settings: Settings) -> 
 
     async def scenario() -> None:
         await dp.feed_update(bot=bot, update=_update(1, message=_video_message(height=1080)))
-        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:lossless", 2))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:standard", 2))
         await dp.feed_update(bot=bot, update=_callback(session, "tvc:h:720", 3))
         # a stale second tap must not submit twice
         await dp.feed_update(bot=bot, update=_callback(session, "tvc:h:480", 4))
@@ -303,7 +303,7 @@ def test_resolution_choice_submits_job_with_user_options(settings: Settings) -> 
     asyncio.run(scenario())
     assert len(service.submitted) == 1
     job = service.submitted[0]
-    assert job.quality == "lossless"
+    assert job.quality == "standard"
     assert job.target_height == 720
     assert job.input_path is None  # video metadata knew the resolution
     assert any("فایل دریافت شد" in (edit.text or "") for edit in _edits(session))
@@ -391,3 +391,68 @@ def test_document_without_metadata_downloads_to_probe(
     assert job.quality == "standard"
     assert job.target_height == 480
     assert job.input_path is not None  # the pipeline reuses the probed file
+
+
+def test_lossless_starts_immediately_at_native_resolution(settings: Settings) -> None:
+    """'No quality loss' skips the resolution menu and keeps the native size."""
+    dp, session, bot, service = _build(settings)
+
+    async def scenario() -> None:
+        await dp.feed_update(bot=bot, update=_update(1, message=_video_message(height=1080)))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:lossless", 2))
+
+    asyncio.run(scenario())
+    edits = _edits(session)
+    assert len(edits) == 1  # straight to "received" — no resolution menu
+    assert "رزولوشن خروجی" not in (edits[0].text or "")
+    assert "فایل دریافت شد" in (edits[0].text or "")
+    assert len(service.submitted) == 1
+    job = service.submitted[0]
+    assert job.quality == "lossless"
+    assert job.target_height == 1080  # the video's own resolution
+    assert job.input_path is None
+
+
+def test_document_lossless_submits_directly_after_probe(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Documents need one download+probe, then lossless starts by itself."""
+    dp, session, bot, service = _build(settings)
+
+    async def fake_download(_bot: object, _file_path: object, dest: Path, **kwargs: object) -> None:
+        Path(dest).write_bytes(b"fake-video-bytes")
+
+    async def fake_probe(path: object, **kwargs: object) -> VideoInfo:
+        return VideoInfo(
+            duration=2.0,
+            width=1280,
+            height=720,
+            fps=30.0,
+            v_codec="h264",
+            a_codec="aac",
+            v_bitrate_kbps=800,
+            a_bitrate_kbps=128,
+            size_bytes=16,
+            pix_fmt="yuv420p",
+            has_video=True,
+        )
+
+    monkeypatch.setattr("compressor.handlers.download_file", fake_download)
+    monkeypatch.setattr("compressor.handlers.probe", fake_probe)
+
+    async def scenario() -> None:
+        await dp.feed_update(bot=bot, update=_update(1, message=_document_message()))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:lossless", 2))
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        if service.submitted and service.submitted[0].input_path is not None:
+            shutil.rmtree(Path(service.submitted[0].input_path).parent, ignore_errors=True)
+
+    assert not any("رزولوشن خروجی" in (edit.text or "") for edit in _edits(session))
+    assert len(service.submitted) == 1
+    job = service.submitted[0]
+    assert job.quality == "lossless"
+    assert job.target_height == 720  # probed native resolution
+    assert job.input_path is not None
