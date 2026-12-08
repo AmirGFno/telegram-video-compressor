@@ -112,3 +112,7 @@ def setup_handlers(dp: Router, service: CompressionService, settings: Settings) 
                 await status.edit_text(texts.received(display_name, size_text, position))
             except TelegramAPIError as exc:
                 log.debug("could not show queue position: %s", exc)
+
+    # Without this call the router (and every handler above) stays detached:
+    # the bot would poll Telegram happily while silently ignoring all updates.
+    dp.include_router(router)
