@@ -1,0 +1,55 @@
+# Two services:
+#   bot             — the compressor bot itself
+#   local-bot-api   — optional Local Bot API server (enable with --profile local)
+#
+# Standard usage (official Bot API, files up to 20 MB):
+#     docker compose up -d --build
+#
+# With ~2 GB support:
+#     1. set BOT_API_MODE=local and BOT_API_BASE=http://local-bot-api:8081 in .env
+#     2. set TELEGRAM_API_ID / TELEGRAM_API_HASH in .env (my.telegram.org)
+#     3. docker compose --profile local up -d --build
+#
+# Requires Docker Compose v2 (the bot retries connecting on startup, so the
+# two services do not need an explicit dependency ordering).
+
+services:
+  bot:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - bot-tmp:/var/tmp/videos
+      # Shared with local-bot-api: in --local mode getFile returns absolute
+      # paths inside this volume and the bot reads them directly.
+      - botapi-data:/var/lib/telegram-bot-api:ro
+    # --- GPU passthrough examples (uncomment what fits your server) ---
+    # NVIDIA GPU (requires nvidia-container-toolkit):
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    # Intel/AMD GPU via VAAPI:
+    # devices:
+    #   - /dev/dri:/dev/dri
+
+  local-bot-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.local-bot-api
+    restart: unless-stopped
+    profiles: ["local"]
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+    ports:
+      - "8081:8081"
+    volumes:
+      - botapi-data:/var/lib/telegram-bot-api
+
+volumes:
+  bot-tmp:
+  botapi-data:
