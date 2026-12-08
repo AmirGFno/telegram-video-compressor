@@ -21,6 +21,7 @@ ALL_ENV_KEYS = (
     "MAX_FPS",
     "X264_PRESET",
     "CRF",
+    "CRF_LOSSLESS",
     "NVENC_CQ",
     "QSV_GLOBAL_QUALITY",
     "VAAPI_QP",

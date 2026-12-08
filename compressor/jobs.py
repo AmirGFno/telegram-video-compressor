@@ -74,6 +74,10 @@ class Job:
     file_name: str
     file_size: int | None
     status: Message | None = None
+    # User choices from the pre-flight menu:
+    quality: str = "standard"  # "standard" | "lossless"
+    target_height: int | None = None  # None → settings.max_height
+    input_path: Path | None = None  # already downloaded (skips download)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     cancelled: bool = False
     started: bool = False
@@ -81,7 +85,7 @@ class Job:
     throttle: Throttle | None = None
 
 
-def _input_suffix(file_name: str) -> str:
+def input_suffix(file_name: str) -> str:
     suffix = Path(safe_filename(file_name)).suffix.lower()
     return suffix if suffix in _INPUT_SUFFIX_OK else ".mp4"
 
@@ -202,52 +206,58 @@ class CompressionService:
         job.throttle = Throttle(self.settings.status_edit_interval)
         tmp_dir: Path | None = None
         try:
-            size_hint = human_size(job.file_size)
-            # In local mode getFile blocks until the server finished pulling
-            # the file from Telegram, so explain that phase up-front.
-            initial_text = (
-                texts.fetching()
-                if self.settings.mode == "local"
-                else texts.downloading(0.0, human_size(0), size_hint, "—")
-            )
-            await self._edit(job, initial_text, force=True)
-
-            # --- download ------------------------------------------------
-            telegram_file = await self.bot.get_file(job.file_id)
-            if not telegram_file.file_path:
-                raise CompressorError("getFile returned no file_path")
-            tmp_dir = Path(
-                tempfile.mkdtemp(prefix=f"tvc-{job.chat_id}-", dir=self.settings.temp_dir)
-            )
             job.file_name = job.file_name or "video.mp4"
-            input_path = tmp_dir / f"input{_input_suffix(job.file_name)}"
-            total_size = job.file_size
+            if job.input_path is not None:
+                # The pre-flight menu already downloaded and probed the file
+                # (documents have no resolution in their Telegram metadata).
+                input_path = Path(job.input_path)
+                tmp_dir = input_path.parent
+            else:
+                size_hint = human_size(job.file_size)
+                # In local mode getFile blocks until the server finished pulling
+                # the file from Telegram, so explain that phase up-front.
+                initial_text = (
+                    texts.fetching()
+                    if self.settings.mode == "local"
+                    else texts.downloading(0.0, human_size(0), size_hint, "—")
+                )
+                await self._edit(job, initial_text, force=True)
 
-            async def on_download(done: int, total: int | None, speed: float) -> None:
-                known_total = total or total_size
-                if known_total:
-                    percent = min(100.0, done / known_total * 100.0)
-                    text = texts.downloading(
-                        percent,
-                        human_size(done),
-                        human_size(known_total),
-                        human_speed(speed),
-                    )
-                else:
-                    text = texts.downloading_unknown(human_size(done), human_speed(speed))
-                await self._edit(job, text)
+                # --- download --------------------------------------------
+                telegram_file = await self.bot.get_file(job.file_id)
+                if not telegram_file.file_path:
+                    raise CompressorError("getFile returned no file_path")
+                tmp_dir = Path(
+                    tempfile.mkdtemp(prefix=f"tvc-{job.chat_id}-", dir=self.settings.temp_dir)
+                )
+                input_path = tmp_dir / f"input{input_suffix(job.file_name)}"
+                total_size = job.file_size
 
-            await download_file(
-                self.bot,
-                telegram_file.file_path,
-                input_path,
-                total_size=total_size,
-                on_progress=on_download,
-                cancel_event=job.cancel_event,
-                timeout=self.settings.download_timeout,
-            )
-            if job.cancel_event.is_set():
-                raise JobCancelled("cancelled after download")
+                async def on_download(done: int, total: int | None, speed: float) -> None:
+                    known_total = total or total_size
+                    if known_total:
+                        percent = min(100.0, done / known_total * 100.0)
+                        text = texts.downloading(
+                            percent,
+                            human_size(done),
+                            human_size(known_total),
+                            human_speed(speed),
+                        )
+                    else:
+                        text = texts.downloading_unknown(human_size(done), human_speed(speed))
+                    await self._edit(job, text)
+
+                await download_file(
+                    self.bot,
+                    telegram_file.file_path,
+                    input_path,
+                    total_size=total_size,
+                    on_progress=on_download,
+                    cancel_event=job.cancel_event,
+                    timeout=self.settings.download_timeout,
+                )
+                if job.cancel_event.is_set():
+                    raise JobCancelled("cancelled after download")
 
             # --- probe ---------------------------------------------------
             info = await probe(input_path, ffprobe=self.settings.ffprobe_path)
@@ -265,6 +275,8 @@ class CompressionService:
                 self.encoder,
                 input_path=input_path,
                 output_path=output_path,
+                quality=job.quality,
+                target_height=job.target_height,
             )
             resolution = f"{info.width}×{info.height}"
             if plan.target_height:

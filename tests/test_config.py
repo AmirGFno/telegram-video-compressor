@@ -16,6 +16,7 @@ def test_minimal_settings(clean_env: None) -> None:
     assert settings.max_fps == 60
     assert settings.x264_preset == "veryfast"
     assert settings.crf == 23
+    assert settings.crf_lossless == 18
     assert settings.audio_bitrate == "128k"
     assert settings.max_concurrent_jobs == 1
     assert settings.official_max_download == 20 * 1024 * 1024
@@ -69,6 +70,8 @@ def test_unknown_mode_rejected(clean_env: None, monkeypatch: pytest.MonkeyPatch)
     [
         ("CRF", "abc"),
         ("CRF", "99"),
+        ("CRF_LOSSLESS", "abc"),
+        ("CRF_LOSSLESS", "99"),
         ("MAX_HEIGHT", "72"),
         ("X264_PRESET", "warp-speed"),
         ("AUDIO_BITRATE", "128"),

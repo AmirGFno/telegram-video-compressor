@@ -194,3 +194,76 @@ def test_full_pipeline(ffmpeg_path: str, tmp_path: Path, monkeypatch: pytest.Mon
 
     # --- workspace cleaned up --------------------------------------------
     assert list(work_dir.iterdir()) == []
+
+
+class NoDownloadBot(FakeBot):
+    """A pre-downloaded input must skip get_file entirely."""
+
+    async def get_file(self, file_id: str) -> SimpleNamespace:
+        raise AssertionError("get_file must not be called for a pre-downloaded input")
+
+
+def test_pipeline_with_pre_downloaded_input(
+    ffmpeg_path: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The resolution menu downloads once; the job must reuse that file."""
+    sample = tmp_path / "sample.mp4"
+    _generate_sample(ffmpeg_path, sample)
+    data = sample.read_bytes()
+
+    fake_ffprobe = tmp_path / "ffprobe"
+    _write_fake_ffprobe(fake_ffprobe)
+
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    selection_dir = work_dir / "sel"
+    selection_dir.mkdir()
+    input_path = selection_dir / "input.mp4"
+    input_path.write_bytes(data)
+
+    monkeypatch.setenv("BOT_TOKEN", VALID_TOKEN)
+    monkeypatch.setenv("TEMP_DIR", str(work_dir))
+    for key in ALL_ENV_KEYS:
+        if key not in ("BOT_TOKEN", "TEMP_DIR"):
+            monkeypatch.delenv(key, raising=False)
+    settings = load_settings()
+    settings = replace(settings, ffmpeg_path=ffmpeg_path, ffprobe_path=str(fake_ffprobe))
+
+    bot = NoDownloadBot(data)
+    status = FakeStatus()
+    service = CompressionService(bot, settings, CPU)
+
+    async def scenario() -> None:
+        await service.start()
+        try:
+            job = Job(
+                chat_id=42,
+                message=None,  # type: ignore[arg-type] - not used by the pipeline
+                file_id="BAACAgIAAxkBAAI",
+                file_name="clip.mp4",
+                file_size=len(data),
+                status=status,  # type: ignore[arg-type]
+                quality="lossless",
+                target_height=360,
+                input_path=input_path,
+            )
+            position = await service.submit(job)
+            assert position == 1
+            await asyncio.wait_for(service._queue.join(), timeout=180)
+        finally:
+            await service.stop()
+
+    asyncio.run(scenario())
+
+    assert len(bot.sent) == 1
+    sent = bot.sent[0]
+    assert sent["filename"] == "clip_compressed.mp4"
+    assert "فشرده‌سازی انجام شد" in sent["caption"]
+
+    joined = "\n".join(status.texts)
+    assert "در حال دریافت فایل" not in joined  # download was skipped
+    assert "در حال فشرده‌سازی" in joined
+    assert status.texts[-1].startswith("✅ ارسال شد")
+
+    # the pre-downloaded directory is owned (and cleaned) by the pipeline
+    assert list(work_dir.iterdir()) == []
