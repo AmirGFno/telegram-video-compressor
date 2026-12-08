@@ -1,0 +1,214 @@
+"""All user-facing strings of the bot (Persian).
+
+Templates are plain Python strings; builders assemble them so that callers
+never have to remember placeholder names.  Dynamic values that come from the
+user (file names, ffmpeg errors) must be HTML-escaped by the caller because
+the bot sends messages with HTML parse mode.
+"""
+
+from __future__ import annotations
+
+from .utils import progress_bar
+
+WELCOME = (
+    "سلام! 👋\n\n"
+    "با من می‌تونی ویدیوهات رو با حفظ کیفیت، حجم‌شون رو کم کنی.\n\n"
+    "▶️ کافیه یک ویدیو بفرستی تا شروع کنم.\n"
+    "ℹ️ جزئیات بیشتر: /help"
+)
+
+HELP = (
+    "📖 <b>راهنما</b>\n\n"
+    "▶️ یک ویدیو برایم بفرست تا فشرده‌اش کنم و دوباره برایت بفرستم.\n\n"
+    "⚙️ ویژگی‌ها:\n"
+    "• دریافت و ارسال ویدیوهای بزرگ تا ۲ گیگابایت (با Local Bot API)\n"
+    "• تشخیص خودکار GPU و استفاده از سریع‌ترین روش پردازش\n"
+    "• نمایش زنده پیشرفت، سرعت و زمان باقی‌مانده\n\n"
+    "🛠 دستورات:\n"
+    "/cancel — لغو پردازش در حال اجرا\n"
+    "/help — نمایش همین راهنما\n\n"
+    "💡 برای ویدیوهای بیش از ۲۰ مگابایت باید Local Bot API روی سرور "
+    "فعال باشد (توضیح کامل در README پروژه)."
+)
+
+BUSY = (
+    "⏳ یک ویدیوی دیگر از شما در حال پردازش است؛ لطفاً تا پایان آن صبر کنید یا با /cancel لغو کنید."
+)
+
+CANCELLED = "✖️ پردازش لغو شد."
+
+NO_VIDEO = "❌ در این فایل ویدیویی پیدا نشد."
+
+ERROR_DOWNLOAD = "❌ خطا در دریافت فایل از تلگرام؛ لطفاً دوباره تلاش کنید."
+
+ERROR_SEND = "❌ خطا در ارسال فایل نهایی؛ لطفاً دوباره تلاش کنید."
+
+ERROR_UNEXPECTED = "❌ خطای غیرمنتظره‌ای رخ داد؛ لطفاً دوباره تلاش کنید."
+
+NO_BENEFIT = (
+    "👍 نیازی به فشرده‌سازی نبود\n\nکیفیت ویدیو از حد بهینه بهتر بود؛ فایل اصلی بدون تغییر ارسال شد."
+)
+
+
+def received(name: str, size: str, position: int | None = None) -> str:
+    lines = [
+        "📥 <b>فایل دریافت شد</b>",
+        "",
+        f"📁 نام: <code>{name}</code>",
+        f"📦 حجم: {size}",
+    ]
+    if position is not None and position > 1:
+        lines += ["", f"⏳ در صف پردازش — رتبه: {position}"]
+    else:
+        lines += ["", "⏳ به‌زودی پردازش می‌شود..."]
+    return "\n".join(lines)
+
+
+def fetching() -> str:
+    return "\n".join(
+        [
+            "📥 <b>دریافت فایل از تلگرام</b>",
+            "",
+            "فایل ابتدا روی سرور Local دانلود می‌شود؛",
+            "برای ویدیوهای بزرگ ممکن است چند دقیقه طول بکشد. ⏳",
+        ]
+    )
+
+
+def downloading(percent: float, downloaded: str, total: str, speed: str) -> str:
+    return "\n".join(
+        [
+            "📥 <b>در حال دریافت فایل</b>",
+            "",
+            f"{progress_bar(percent)} <b>{percent:.0f}%</b>",
+            f"📦 {downloaded} از {total}",
+            f"⚡️ سرعت: {speed}",
+        ]
+    )
+
+
+def downloading_unknown(downloaded: str, speed: str) -> str:
+    return "\n".join(
+        [
+            "📥 <b>در حال دریافت فایل</b>",
+            "",
+            f"📦 دریافت‌شده: {downloaded}",
+            f"⚡️ سرعت: {speed}",
+        ]
+    )
+
+
+def compressing(
+    *,
+    method: str,
+    resolution: str,
+    percent: float | None,
+    elapsed: str,
+    eta: str,
+    fps: str,
+    speed: str,
+    out_size: str,
+) -> str:
+    lines = [
+        "⚙️ <b>در حال فشرده‌سازی</b>",
+        "",
+        f"🎬 روش: {method}",
+        f"📐 رزولوشن: {resolution}",
+    ]
+    if percent is not None:
+        lines.append(f"{progress_bar(percent)} <b>{percent:.0f}%</b>")
+    lines += [
+        f"⏱ سپری‌شده: {elapsed} | باقی‌مانده: {eta}",
+        f"🎞 سرعت: {fps} fps ×{speed}",
+        f"📦 حجم خروجی: {out_size}",
+    ]
+    return "\n".join(lines)
+
+
+def uploading(size: str) -> str:
+    return "\n".join(
+        [
+            "📤 <b>در حال ارسال فایل نهایی</b>",
+            "",
+            f"📦 حجم: {size}",
+            "لطفاً صبر کنید... ممکن است کمی طول بکشد.",
+        ]
+    )
+
+
+def done_caption(
+    *,
+    new_size: str,
+    old_size: str,
+    reduction: int,
+    resolution: str,
+    method: str,
+    elapsed: str,
+) -> str:
+    return "\n".join(
+        [
+            "✅ <b>فشرده‌سازی انجام شد</b>",
+            "",
+            f"📦 حجم: <b>{new_size}</b> ← {old_size} ({reduction}% کاهش)",
+            f"📐 رزولوشن: {resolution}",
+            f"🎬 روش: {method}",
+            f"⏱ زمان پردازش: {elapsed}",
+        ]
+    )
+
+
+def original_caption(*, size: str) -> str:
+    return "\n".join(
+        [
+            "👍 <b>نیازی به فشرده‌سازی نبود</b>",
+            "",
+            "کیفیت ویدیو از حد بهینه بهتر بود؛ فایل اصلی بدون تغییر ارسال شد.",
+            f"📦 حجم: {size}",
+        ]
+    )
+
+
+def copied_caption(*, size: str) -> str:
+    return "\n".join(
+        [
+            "✂️ <b>بدون بازکدگذاری</b>",
+            "",
+            "حجم ویدیو از حد بهینه کمتر بود؛ فقط بازکدگذاری (remux) شد "
+            "تا بدون هیچ افت کیفیتی آماده ارسال شود.",
+            f"📦 حجم: {size}",
+        ]
+    )
+
+
+def done_final(elapsed: str) -> str:
+    return f"✅ ارسال شد — کل زمان: {elapsed}"
+
+
+def error(detail: str) -> str:
+    return f"❌ پردازش با خطا مواجه شد؛ لطفاً دوباره تلاش کنید.\n<code>{detail}</code>"
+
+
+def official_download_limit(size: str, limit: str) -> str:
+    return "\n".join(
+        [
+            "🚫 <b>حجم فایل زیاد است</b>",
+            "",
+            f"این ویدیو {size} است و سقف دریافت با Bot API رسمی {limit} می‌باشد.",
+            "",
+            "برای دریافت و ارسال ویدیوهای تا ۲ گیگابایت باید Local Bot API Server راه‌اندازی شود.",
+            "📖 راهنما: بخش «Local Bot API» در README پروژه.",
+        ]
+    )
+
+
+def official_upload_limit(size: str, limit: str) -> str:
+    return "\n".join(
+        [
+            "🚫 <b>حجم فایل خروجی زیاد است</b>",
+            "",
+            f"فایل خروجی {size} است و سقف ارسال با Bot API رسمی {limit} می‌باشد.",
+            "",
+            "برای ارسال فایل‌های بزرگ، Local Bot API Server را فعال کنید.",
+            "📖 راهنما: بخش «Local Bot API» در README پروژه.",
+        ]
+    )

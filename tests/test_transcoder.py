@@ -1,0 +1,260 @@
+"""Tests for ffprobe parsing and ffmpeg command planning."""
+
+from __future__ import annotations
+
+from compressor.config import Settings
+from compressor.hardware import Encoder
+from compressor.transcoder import (
+    VideoInfo,
+    build_plan,
+    parse_ffprobe_output,
+)
+
+CPU = Encoder(key="cpu", codec="libx264", label="x264 (پردازشگر)")
+NVENC = Encoder(key="nvenc", codec="h264_nvenc", label="NVENC (گرافیک NVIDIA)")
+VAAPI = Encoder(
+    key="vaapi", codec="h264_vaapi", label="VAAPI (گرافیک)", device="/dev/dri/renderD128"
+)
+QSV = Encoder(key="qsv", codec="h264_qsv", label="QSV (پردازشگر اینتل)")
+
+
+def make_info(**overrides) -> VideoInfo:
+    defaults = dict(
+        duration=60.0,
+        width=1920,
+        height=1080,
+        fps=30.0,
+        v_codec="h264",
+        a_codec="aac",
+        v_bitrate_kbps=8000,
+        a_bitrate_kbps=128,
+        size_bytes=60_000_000,
+        pix_fmt="yuv420p",
+        has_video=True,
+    )
+    defaults.update(overrides)
+    return VideoInfo(**defaults)
+
+
+def make_plan(info: VideoInfo, settings: Settings, encoder: Encoder = CPU):
+    return build_plan(
+        info,
+        settings,
+        encoder,
+        input_path="/tmp/input.mp4",
+        output_path="/tmp/output.mp4",
+    )
+
+
+# ---------------------------------------------------------------------------
+# ffprobe parsing
+# ---------------------------------------------------------------------------
+
+
+def _ffprobe_json() -> dict:
+    return {
+        "format": {
+            "duration": "60.500000",
+            "size": "60000000",
+            "bit_rate": "7933884",
+        },
+        "streams": [
+            {
+                "codec_type": "video",
+                "codec_name": "h264",
+                "width": 1920,
+                "height": 1080,
+                "bit_rate": "7800000",
+                "avg_frame_rate": "30000/1001",
+                "r_frame_rate": "30/1",
+                "pix_fmt": "yuv420p",
+                "disposition": {"attached_pic": 0},
+            },
+            {
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "bit_rate": "128000",
+            },
+        ],
+    }
+
+
+def test_parse_ffprobe_output_basic() -> None:
+    info = parse_ffprobe_output(_ffprobe_json(), size_bytes=60_000_000)
+    assert info.has_video
+    assert info.width == 1920
+    assert info.height == 1080
+    assert info.v_codec == "h264"
+    assert info.a_codec == "aac"
+    assert info.duration == 60.5
+    assert info.v_bitrate_kbps == 7800
+    assert info.a_bitrate_kbps == 128
+    assert info.fps is not None and abs(info.fps - 29.97) < 0.01
+
+
+def test_rotation_swaps_dimensions() -> None:
+    data = _ffprobe_json()
+    video = data["streams"][0]
+    video["width"] = 1080
+    video["height"] = 1920
+    video["side_data_list"] = [{"rotation": 90}]
+    info = parse_ffprobe_output(data, size_bytes=1)
+    assert info.width == 1920
+    assert info.height == 1080
+
+
+def test_cover_art_is_not_a_video() -> None:
+    data = _ffprobe_json()
+    data["streams"] = [
+        {
+            "codec_type": "video",
+            "codec_name": "mjpeg",
+            "width": 600,
+            "height": 600,
+            "disposition": {"attached_pic": 1},
+        },
+        {"codec_type": "audio", "codec_name": "mp3", "bit_rate": "320000"},
+    ]
+    info = parse_ffprobe_output(data, size_bytes=1)
+    assert not info.has_video
+    assert info.a_codec == "mp3"
+
+
+def test_duration_falls_back_to_stream_duration() -> None:
+    data = _ffprobe_json()
+    del data["format"]["duration"]
+    data["streams"][0]["duration"] = "42.0"
+    info = parse_ffprobe_output(data, size_bytes=1)
+    assert info.duration == 42.0
+
+
+def test_unknown_frame_rate_is_none() -> None:
+    data = _ffprobe_json()
+    data["streams"][0]["avg_frame_rate"] = "0/0"
+    data["streams"][0]["r_frame_rate"] = "0/0"
+    info = parse_ffprobe_output(data, size_bytes=1)
+    assert info.fps is None
+
+
+# ---------------------------------------------------------------------------
+# command planning
+# ---------------------------------------------------------------------------
+
+
+def test_1080p_is_downscaled_and_transcoded(settings: Settings) -> None:
+    plan = make_plan(make_info(), settings)
+    assert plan.mode == "transcode"
+    assert plan.target_height == 720
+    cmd = plan.command
+    assert cmd[0] == settings.ffmpeg_path
+    assert "-vf" in cmd
+    assert cmd[cmd.index("-vf") + 1] == "scale=-2:720"
+    assert "libx264" in cmd
+    assert cmd[cmd.index("-crf") + 1] == "23"
+    assert cmd[cmd.index("-c:a") + 1] == "copy"
+    assert "-movflags" in cmd
+    assert "+faststart" in cmd
+    assert "-progress" in cmd
+    assert cmd[cmd.index("-progress") + 1] == "pipe:1"
+    assert cmd[-1] == "/tmp/output.mp4"
+    # no subtitles/data streams, explicit stream selection
+    assert cmd[cmd.index("-map") + 1] == "0:v:0"
+    assert "-sn" in cmd and "-dn" in cmd
+
+
+def test_low_bitrate_720p_uses_stream_copy(settings: Settings) -> None:
+    info = make_info(height=720, width=1280, v_bitrate_kbps=900)
+    plan = make_plan(info, settings)
+    assert plan.mode == "copy"
+    assert plan.target_height is None
+    assert "-c" in plan.command
+    assert plan.command[plan.command.index("-c") + 1] == "copy"
+    assert "-c:v" not in plan.command
+    assert "-vf" not in plan.command
+
+
+def test_vp9_is_never_copied(settings: Settings) -> None:
+    info = make_info(v_codec="vp9", v_bitrate_kbps=500, height=720)
+    plan = make_plan(info, settings)
+    assert plan.mode == "transcode"
+    assert "libx264" in plan.command
+
+
+def test_high_fps_forces_transcode_and_fps_filter(settings: Settings) -> None:
+    info = make_info(height=720, v_bitrate_kbps=500, fps=120.0)
+    plan = make_plan(info, settings)
+    assert plan.mode == "transcode"
+    cmd = plan.command
+    assert cmd[cmd.index("-vf") + 1] == "fps=60"
+
+
+def test_unknown_video_bitrate_forces_transcode(settings: Settings) -> None:
+    info = make_info(v_bitrate_kbps=None, height=480)
+    plan = make_plan(info, settings)
+    assert plan.mode == "transcode"
+
+
+def test_no_audio_stream_adds_an(settings: Settings) -> None:
+    plan = make_plan(make_info(a_codec=None), settings)
+    assert "-an" in plan.command
+    assert "-c:a" not in plan.command
+
+
+def test_high_bitrate_audio_is_reencoded(settings: Settings) -> None:
+    plan = make_plan(make_info(a_bitrate_kbps=256), settings)
+    cmd = plan.command
+    assert cmd[cmd.index("-c:a") + 1] == "aac"
+    assert cmd[cmd.index("-b:a") + 1] == "128k"
+
+
+def test_small_video_keeps_resolution(settings: Settings) -> None:
+    plan = make_plan(make_info(width=640, height=360, v_bitrate_kbps=4000), settings)
+    assert plan.mode == "transcode"
+    assert plan.target_height is None
+    assert "-vf" not in plan.command
+
+
+def test_nvenc_command(settings: Settings) -> None:
+    plan = make_plan(make_info(), settings, NVENC)
+    cmd = plan.command
+    assert "h264_nvenc" in cmd
+    assert cmd[cmd.index("-cq") + 1] == "25"
+    assert cmd[cmd.index("-b:v") + 1] == "0"
+    assert "-vaapi_device" not in cmd
+
+
+def test_qsv_command(settings: Settings) -> None:
+    plan = make_plan(make_info(), settings, QSV)
+    cmd = plan.command
+    assert "h264_qsv" in cmd
+    assert cmd[cmd.index("-global_quality") + 1] == "26"
+
+
+def test_vaapi_command(settings: Settings) -> None:
+    plan = make_plan(make_info(), settings, VAAPI)
+    cmd = plan.command
+    # the device option must precede the input
+    assert cmd[cmd.index("-vaapi_device") + 1] == "/dev/dri/renderD128"
+    assert cmd.index("-vaapi_device") < cmd.index("-i")
+    filters = cmd[cmd.index("-vf") + 1]
+    assert "scale=-2:720" in filters
+    assert filters.endswith("format=nv12,hwupload")
+    assert "h264_vaapi" in cmd
+    assert cmd[cmd.index("-qp") + 1] == "28"
+
+
+def test_vaapi_without_scaling_still_uploads(settings: Settings) -> None:
+    info = make_info(width=640, height=480, v_bitrate_kbps=5000)
+    plan = make_plan(info, settings, VAAPI)
+    filters = plan.command[plan.command.index("-vf") + 1]
+    assert filters == "format=nv12,hwupload"
+
+
+def test_copy_mode_command_shape(settings: Settings) -> None:
+    info = make_info(height=720, width=1280, v_bitrate_kbps=600)
+    plan = make_plan(info, settings)
+    cmd = plan.command
+    assert cmd[cmd.index("-i") + 1] == "/tmp/input.mp4"
+    assert cmd[cmd.index("-c") + 1] == "copy"
+    assert "-movflags" in cmd
+    assert cmd[-1] == "/tmp/output.mp4"

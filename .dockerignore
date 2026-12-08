@@ -1,0 +1,15 @@
+.git
+.venv
+venv
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+.env
+tests
+third_party
+.local-bot-api
+*.mp4
+*.mkv
+docker-compose.yml
+Dockerfile.local-bot-api

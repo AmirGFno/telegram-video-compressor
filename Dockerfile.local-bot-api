@@ -1,0 +1,42 @@
+# Local Bot API Server (tdlib/telegram-bot-api) built from source.
+# With `--local` the server lifts the Bot API file limits: downloads have no
+# size limit and uploads work up to 2000 MB.
+#
+# Note: the server exposes only the JSON /bot endpoint — files it downloads
+# from Telegram are stored under --dir and must be read from disk, which is
+# why docker-compose.yml mounts the same volume into the bot container.
+
+FROM debian:bookworm-slim AS build
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        git cmake g++ gperf ca-certificates zlib1g-dev libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --recursive https://github.com/tdlib/telegram-bot-api.git /src
+WORKDIR /src
+RUN cmake -B build -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build build -j"$(nproc)"
+
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3 zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /src/build/telegram-bot-api /usr/local/bin/telegram-bot-api
+
+RUN useradd --system --create-home botapi \
+    && mkdir -p /var/lib/telegram-bot-api \
+    && chown -R botapi:botapi /var/lib/telegram-bot-api
+USER botapi
+
+VOLUME /var/lib/telegram-bot-api
+EXPOSE 8081
+
+# TELEGRAM_API_ID / TELEGRAM_API_HASH come from my.telegram.org and are read
+# natively from the environment by the server.
+CMD ["telegram-bot-api", \
+     "--local", \
+     "--dir=/var/lib/telegram-bot-api", \
+     "--http-port=8081"]
