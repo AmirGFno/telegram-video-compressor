@@ -70,9 +70,13 @@ async def _run(settings: Settings, encoder: Encoder) -> None:
     service = CompressionService(bot, settings, encoder)
     setup_handlers(dp, service, settings)
 
-    async def _preflight() -> None:
+    # Wait until Telegram is reachable and the token is valid. bot.me() caches
+    # the result, so the polling loop's own me() call becomes a no-op and can
+    # no longer kill the process on a transient connection error.
+    while True:
         try:
-            me = await bot.get_me()
+            me = await bot.me()
+            break
         except TelegramUnauthorizedError:
             print(
                 "❌ BOT_TOKEN نامعتبر است؛ توکن جدید از @BotFather بگیرید و دوباره اجرا کنید.",
@@ -80,15 +84,22 @@ async def _run(settings: Settings, encoder: Encoder) -> None:
             )
             raise SystemExit(1) from None
         except TelegramNetworkError as exc:
-            log.warning("preflight get_me failed (%s), continuing...", exc)
-            return
-        log.info("bot authorized as @%s", me.username)
+            log.warning("Telegram is unreachable (%s); retrying in 10 seconds...", exc)
+            await asyncio.sleep(10)
+    log.info("bot authorized as @%s", me.username)
 
-    dp.startup.register(_preflight)
     dp.startup.register(service.start)
     dp.shutdown.register(service.stop)
 
-    await dp.start_polling(bot)
+    # The getUpdates loop already retries network errors internally; this
+    # outer guard covers failures of the polling bootstrap itself.
+    while True:
+        try:
+            await dp.start_polling(bot)
+            return  # clean shutdown requested via SIGINT/SIGTERM
+        except TelegramNetworkError as exc:
+            log.warning("polling interrupted (%s); restarting in 10 seconds...", exc)
+            await asyncio.sleep(10)
 
 
 def main() -> None:

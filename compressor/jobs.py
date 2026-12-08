@@ -77,6 +77,7 @@ class Job:
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     cancelled: bool = False
     started: bool = False
+    queue_counted: bool = False  # still counted in the position counter
     throttle: Throttle | None = None
 
 
@@ -108,12 +109,15 @@ class CompressionService:
         self._active: dict[int, Job] = {}
         self._workers: list[asyncio.Task[None]] = []
         self._running = 0
+        self._queued = 0  # live (not cancelled) jobs waiting in the queue
 
     # ------------------------------------------------------------------
     # lifecycle
     # ------------------------------------------------------------------
 
     async def start(self) -> None:
+        if self._workers:
+            return  # already running (startup hook can fire again on polling retry)
         for index in range(self.settings.max_concurrent_jobs):
             task = asyncio.create_task(self._worker(), name=f"compress-worker-{index}")
             self._workers.append(task)
@@ -135,11 +139,19 @@ class CompressionService:
         """True while this chat has a queued or running job."""
         return chat_id in self._active
 
+    def _unqueue(self, job: Job) -> None:
+        """Drop a job from the position counter exactly once."""
+        if job.queue_counted:
+            job.queue_counted = False
+            self._queued = max(0, self._queued - 1)
+
     async def submit(self, job: Job) -> int:
         """Enqueue a job and return its 1-based queue position."""
         self._active[job.chat_id] = job
+        job.queue_counted = True
+        self._queued += 1
         await self._queue.put(job)
-        return self._running + self._queue.qsize()
+        return self._running + self._queued
 
     async def cancel(self, chat_id: int) -> bool:
         """Cancel the queued/running job of a chat. Returns False if none."""
@@ -149,6 +161,7 @@ class CompressionService:
         job.cancelled = True
         job.cancel_event.set()
         if not job.started:
+            self._unqueue(job)
             if self._active.get(chat_id) is job:
                 del self._active[chat_id]
             await self._edit(job, texts.CANCELLED, force=True)
@@ -165,6 +178,7 @@ class CompressionService:
             try:
                 if job is None:
                     return
+                self._unqueue(job)
                 if job.cancelled:
                     continue
                 self._running += 1
