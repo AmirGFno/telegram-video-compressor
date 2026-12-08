@@ -177,10 +177,12 @@ def setup_handlers(dp: Router, service: CompressionService, settings: Settings) 
         except TelegramAPIError as exc:
             log.debug("resolution menu edit skipped: %s", exc)
 
-    async def _probe_dimensions(chat_id: int, item: _Pending) -> None:
+    async def _probe_dimensions(chat_id: int, item: _Pending, *, submit: bool = False) -> None:
         """Download + ffprobe for files without Telegram resolution metadata.
 
         The downloaded file is kept so the job pipeline can reuse it.
+        ``submit=True`` starts the job right after probing (lossless mode
+        keeps the native resolution, so there is no menu to show).
         """
         try:
             await item.status.edit_text(texts.CHECKING_RESOLUTION)
@@ -231,7 +233,10 @@ def setup_handlers(dp: Router, service: CompressionService, settings: Settings) 
                 return
             item.width, item.height = info.width, info.height
             if pending.get(chat_id) is item:
-                await _show_resolution_menu(chat_id, item)
+                if submit:
+                    await _submit(chat_id, item, item.height)
+                else:
+                    await _show_resolution_menu(chat_id, item)
         except JobCancelled:
             # The cancel path (button or /cancel) already updated the UI.
             _forget(chat_id, item)
@@ -367,7 +372,14 @@ def setup_handlers(dp: Router, service: CompressionService, settings: Settings) 
             if parts[2] not in (_QUALITY_LOSSLESS, _QUALITY_STANDARD):
                 return
             item.quality = parts[2]
-            if item.height:
+            if item.quality == _QUALITY_LOSSLESS:
+                # No resolution menu: the video keeps its own resolution and
+                # compression starts immediately.
+                if item.height:
+                    await _submit(chat_id, item, item.height)
+                else:
+                    await _probe_dimensions(chat_id, item, submit=True)
+            elif item.height:
                 await _show_resolution_menu(chat_id, item)
             else:
                 await _probe_dimensions(chat_id, item)
