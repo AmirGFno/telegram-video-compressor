@@ -7,6 +7,8 @@ from compressor.hardware import Encoder
 from compressor.transcoder import (
     VideoInfo,
     build_plan,
+    build_trim_plan,
+    format_timestamp,
     parse_ffprobe_output,
 )
 
@@ -352,3 +354,54 @@ def test_lossless_remuxes_sources_that_are_already_tiny(settings: Settings) -> N
     info = make_info(height=360, width=640, v_bitrate_kbps=300)
     plan = make_plan(info, settings, quality="lossless", target_height=360)
     assert plan.mode == "copy"
+
+
+# ---------------------------------------------------------------------------
+# trimming
+# ---------------------------------------------------------------------------
+
+
+def make_trim_plan(info: VideoInfo, settings: Settings, **kwargs):
+    return build_trim_plan(
+        info,
+        settings,
+        input_path="/tmp/input.mp4",
+        output_path="/tmp/out.mp4",
+        start=kwargs.pop("start", 5.0),
+        end=kwargs.pop("end", 15.0),
+        **kwargs,
+    )
+
+
+def test_trim_h264_is_stream_copied(settings: Settings) -> None:
+    plan = make_trim_plan(make_info(), settings)
+    cmd = plan.command
+    assert plan.mode == "copy"
+    assert cmd[cmd.index("-ss") + 1] == "5.000"
+    assert cmd[cmd.index("-t") + 1] == "10.000"  # duration, not the end timestamp
+    assert cmd[cmd.index("-c") + 1] == "copy"
+    assert "-c:v" not in cmd
+    assert "برش" in plan.description
+    assert plan.expected_seconds == 10.0
+
+
+def test_trim_re_encodes_unsupported_codecs(settings: Settings) -> None:
+    plan = make_trim_plan(make_info(v_codec="vp9", a_codec="opus", v_bitrate_kbps=2000), settings)
+    cmd = plan.command
+    assert plan.mode == "transcode"
+    assert cmd[cmd.index("-c:v") + 1] == "libx264"
+    assert cmd[cmd.index("-crf") + 1] == str(settings.crf_lossless)
+    assert cmd[cmd.index("-maxrate") + 1] == f"{int(2000 * settings.lossless_max_ratio)}k"
+    assert plan.target_height is None  # trimming never rescales
+
+
+def test_trim_seek_is_clamped_to_zero(settings: Settings) -> None:
+    plan = make_trim_plan(make_info(), settings, start=-4.0, end=6.0)
+    assert plan.command[plan.command.index("-ss") + 1] == "0.000"
+    assert plan.expected_seconds == 6.0
+
+
+def test_format_timestamp_for_captions() -> None:
+    assert format_timestamp(0) == "00:00"
+    assert format_timestamp(95.9) == "01:35"
+    assert format_timestamp(3725) == "01:02:05"

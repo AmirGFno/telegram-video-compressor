@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import time
 
+import pytest
+
 from compressor.utils import (
     Throttle,
     human_size,
     human_speed,
     human_time,
+    parse_time_range,
+    parse_timestamp,
     progress_bar,
     reduction_percent,
     safe_filename,
@@ -82,3 +86,37 @@ def test_throttle_limits_calls() -> None:
     assert throttle.ready() is False
     throttle._last -= 5.0  # interval elapsed
     assert throttle.ready() is True
+
+
+# ---------------------------------------------------------------------------
+# time ranges typed by the user (video trimming)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("00:30 01:20", (30.0, 80.0)),
+        ("30 80", (30.0, 80.0)),
+        ("1:30-2:00", (90.0, 120.0)),
+        ("0:00:10 0:00:20", (10.0, 20.0)),
+        ("  5,  9.5 ", (5.0, 9.5)),
+    ],
+)
+def test_parse_time_range_accepts_common_formats(text: str, expected: tuple[float, float]) -> None:
+    assert parse_time_range(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["", "30", "abc", "80 30", "1:2:3", "00:30 01:20 01:30", "-5 10", "5 5"],
+)
+def test_parse_time_range_rejects_broken_input(text: str) -> None:
+    assert parse_time_range(text) is None
+
+
+def test_parse_timestamp_formats() -> None:
+    assert parse_timestamp("95") == 95.0
+    assert parse_timestamp("1:30") == 90.0
+    assert parse_timestamp("1:02:03") == 3723.0
+    assert parse_timestamp("nope") is None
