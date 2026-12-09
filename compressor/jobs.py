@@ -18,7 +18,6 @@ import logging
 import shutil
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -35,14 +34,7 @@ from .config import Settings
 from .downloader import download_file
 from .exceptions import CompressorError, JobCancelled
 from .hardware import Encoder
-from .transcoder import (
-    Progress,
-    build_plan,
-    build_trim_plan,
-    format_timestamp,
-    probe,
-    run_ffmpeg,
-)
+from .transcoder import Progress, build_plan, format_timestamp, probe, run_ffmpeg
 from .utils import (
     Throttle,
     human_size,
@@ -86,12 +78,9 @@ class Job:
     quality: str = "standard"  # "standard" | "lossless"
     target_height: int | None = None  # None → settings.max_height
     input_path: Path | None = None  # already downloaded (skips download)
-    # Trim request: cut [trim_start, trim_end) instead of re-encoding everything.
+    # Trim request: keep only [trim_start, trim_end) of the video.
     trim_start: float | None = None
     trim_end: float | None = None
-    # Called with the sent message + output path when the temp dir must survive
-    # the job (the trim flow re-opens the menu for the freshly cut clip).
-    on_done: Callable[[Message, Path], Awaitable[None]] | None = None
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     cancelled: bool = False
     started: bool = False
@@ -219,7 +208,6 @@ class CompressionService:
         started_at = time.monotonic()
         job.throttle = Throttle(self.settings.status_edit_interval)
         tmp_dir: Path | None = None
-        handed_off = False  # True when on_done took ownership of tmp_dir
         try:
             job.file_name = job.file_name or "video.mp4"
             if job.input_path is not None:
@@ -285,26 +273,17 @@ class CompressionService:
             # --- plan + transcode ---------------------------------------
             output_path = tmp_dir / "output.mp4"
             is_trim = job.trim_start is not None and job.trim_end is not None
-            if is_trim:
-                assert job.trim_start is not None and job.trim_end is not None
-                plan = build_trim_plan(
-                    info,
-                    self.settings,
-                    input_path=input_path,
-                    output_path=output_path,
-                    start=job.trim_start,
-                    end=job.trim_end,
-                )
-            else:
-                plan = build_plan(
-                    info,
-                    self.settings,
-                    self.encoder,
-                    input_path=input_path,
-                    output_path=output_path,
-                    quality=job.quality,
-                    target_height=job.target_height,
-                )
+            plan = build_plan(
+                info,
+                self.settings,
+                self.encoder,
+                input_path=input_path,
+                output_path=output_path,
+                quality=job.quality,
+                target_height=job.target_height,
+                trim_start=job.trim_start,
+                trim_end=job.trim_end,
+            )
             resolution = f"{info.width}×{info.height}"
             if plan.target_height:
                 resolution += f" → {plan.target_height}p"
@@ -415,17 +394,13 @@ class CompressionService:
 
             # --- upload --------------------------------------------------
             await self._edit(job, texts.uploading(human_size(send_size)), force=True)
-            sent = await self._send(job, send_path, send_name, caption or "")
+            await self._send(job, send_path, send_name, caption or "")
             await self._edit(
                 job,
                 texts.done_final(human_time(time.monotonic() - started_at)),
                 force=True,
             )
-            if job.on_done is not None:
-                # The caller keeps the temp dir alive and continues the flow
-                # (the trim menu re-opens for the clip that was just sent).
-                await job.on_done(sent, output_path)
-                handed_off = True
+
             log.info(
                 "job for chat %s finished: %s -> %s (%s)",
                 job.chat_id,
@@ -448,7 +423,7 @@ class CompressionService:
             log.exception("unexpected failure for chat %s", job.chat_id)
             await self._edit(job, texts.ERROR_UNEXPECTED, force=True)
         finally:
-            if tmp_dir is not None and not handed_off:
+            if tmp_dir is not None:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # ------------------------------------------------------------------
@@ -467,7 +442,7 @@ class CompressionService:
             # "message is not modified" just means the text did not change yet.
             log.debug("status edit skipped: %s", exc)
 
-    async def _send(self, job: Job, path: Path, filename: str, caption: str) -> Message:
+    async def _send(self, job: Job, path: Path, filename: str, caption: str) -> None:
         """Send the result file, abortable via the job's cancel event."""
         send_task = asyncio.create_task(
             self.bot.send_document(
@@ -486,6 +461,6 @@ class CompressionService:
                 with contextlib.suppress(asyncio.CancelledError):
                     await send_task
                 raise JobCancelled("cancelled while uploading")
-            return await send_task
+            await send_task
         finally:
             cancel_task.cancel()
