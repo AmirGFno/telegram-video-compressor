@@ -322,3 +322,33 @@ def test_never_upscales_a_smaller_video(settings: Settings) -> None:
     plan = make_plan(info, settings, target_height=1080)
     assert "-vf" not in plan.command
     assert plan.target_height is None
+
+
+def test_lossless_caps_bitrate_at_a_share_of_the_source(settings: Settings) -> None:
+    """A CRF-only encode can inflate an already-efficient video; the cap prevents it."""
+    info = make_info(v_bitrate_kbps=2000)
+    plan = make_plan(info, settings, quality="lossless")
+    cmd = plan.command
+    cap = int(2000 * settings.lossless_max_ratio)
+    assert cmd[cmd.index("-maxrate") + 1] == f"{cap}k"
+    assert cmd[cmd.index("-bufsize") + 1] == f"{cap * 2}k"
+    assert str(cap) in plan.description
+
+
+def test_lossless_skips_the_cap_when_bitrate_is_unknown(settings: Settings) -> None:
+    plan = make_plan(make_info(v_bitrate_kbps=None), settings, quality="lossless")
+    assert "-maxrate" not in plan.command
+
+
+def test_lossless_re_encodes_instead_of_remuxing_a_compact_file(settings: Settings) -> None:
+    # 900 kbps 720p h264/aac: a remux would not shrink it at all.
+    info = make_info(height=720, width=1280, v_bitrate_kbps=900)
+    assert make_plan(info, settings).mode == "copy"  # standard mode still remuxes
+    lossless = make_plan(info, settings, quality="lossless", target_height=720)
+    assert lossless.mode == "transcode"
+
+
+def test_lossless_remuxes_sources_that_are_already_tiny(settings: Settings) -> None:
+    info = make_info(height=360, width=640, v_bitrate_kbps=300)
+    plan = make_plan(info, settings, quality="lossless", target_height=360)
+    assert plan.mode == "copy"
