@@ -265,6 +265,25 @@ def _can_copy(info: VideoInfo, settings: Settings, *, target_height: int) -> boo
     return info.v_bitrate_kbps <= settings.copy_below_bitrate_kbps
 
 
+_QUALITY_STANDARD = "standard"
+_QUALITY_LOSSLESS = "lossless"
+
+
+def _lossless_cap_kbps(info: VideoInfo, settings: Settings) -> int | None:
+    """Hard ceiling for the "no quality loss" mode, in kbps.
+
+    ``LOSSLESS_MAX_RATIO`` (default 0.75) is the largest fraction of the
+    source video bitrate the encoder may spend, so the output is always
+    meaningfully smaller than the input.  ``None`` means "no ceiling" (the
+    bitrate is unknown, so plain CRF is used and the caller's no-gain
+    fallback may still send the original file).
+    """
+    if not info.v_bitrate_kbps:
+        return None
+    cap = int(info.v_bitrate_kbps * settings.lossless_max_ratio)
+    return max(100, cap)
+
+
 def build_plan(
     info: VideoInfo,
     settings: Settings,
@@ -292,7 +311,13 @@ def build_plan(
     maps = ["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
     mux = ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]
 
-    if _can_copy(info, settings, target_height=effective_height):
+    copy_allowed = _can_copy(info, settings, target_height=effective_height)
+    if copy_allowed and quality == _QUALITY_LOSSLESS:
+        # A remux keeps the exact same bytes, so it never helps when the user
+        # explicitly asked for the file to get smaller — unless the source is
+        # already so tiny that re-encoding would only hurt.
+        copy_allowed = (info.v_bitrate_kbps or 0) < settings.lossless_skip_below_kbps
+    if copy_allowed:
         command = (
             [settings.ffmpeg_path]
             + head
@@ -339,6 +364,14 @@ def build_plan(
             "yuv420p",
         ]
         quality_label = f"x264 (بدون افت کیفیت) — CRF {settings.crf_lossless}"
+        # CRF alone is blind to the input: an already-efficient video can come
+        # out *bigger*, which used to end in "no benefit, sending the original".
+        # A VBV ceiling tied to the source bitrate guarantees a real gain while
+        # leaving CRF in charge whenever the video has bitrate to spare.
+        cap_kbps = _lossless_cap_kbps(info, settings)
+        if cap_kbps:
+            video_args += ["-maxrate", f"{cap_kbps}k", "-bufsize", f"{cap_kbps * 2}k"]
+            quality_label += f"، سقف {cap_kbps} kbps"
     elif encoder.key == "cpu":
         video_args = [
             "-c:v",

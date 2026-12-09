@@ -339,7 +339,9 @@ class CompressionService:
                 # Re-encode did not shrink the file: fall back to the input.
                 send_path, send_size = input_path, input_size
                 send_name = job.file_name
-                caption = texts.original_caption(size=human_size(send_size))
+                caption = texts.original_caption(
+                    size=human_size(send_size), lossless=job.quality == "lossless"
+                )
             else:
                 send_path, send_size = output_path, output_size
                 send_name = _output_name(job.file_name)

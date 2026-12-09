@@ -52,6 +52,8 @@ class Settings:
     x264_preset: str
     crf: int
     crf_lossless: int
+    lossless_max_ratio: float
+    lossless_skip_below_kbps: int
     nvenc_cq: int
     qsv_global_quality: int
     vaapi_qp: int
@@ -154,6 +156,15 @@ def load_settings() -> Settings:
 
     crf = _env_int("CRF", 23, minimum=0, maximum=51)
     crf_lossless = _env_int("CRF_LOSSLESS", 18, minimum=0, maximum=51)
+    # Ceiling for the "no quality loss" mode: the encoder may never spend
+    # more than this fraction of the source's video bitrate, so the output is
+    # always smaller than the input even when the source is already optimal.
+    lossless_max_ratio = _env_float("LOSSLESS_MAX_RATIO", 0.75, minimum=0.2, maximum=1.0)
+    # Below this source bitrate the video is already tiny: re-encoding would
+    # only waste time and quality, so the file is remuxed instead.
+    lossless_skip_below_kbps = _env_int(
+        "LOSSLESS_SKIP_BELOW_KBPS", 450, minimum=0, maximum=1_000_000
+    )
     nvenc_cq = _env_int("NVENC_CQ", 25, minimum=0, maximum=51)
     qsv_global_quality = _env_int("QSV_GLOBAL_QUALITY", 26, minimum=1, maximum=51)
     vaapi_qp = _env_int("VAAPI_QP", 28, minimum=0, maximum=51)
@@ -195,6 +206,8 @@ def load_settings() -> Settings:
         x264_preset=x264_preset,
         crf=crf,
         crf_lossless=crf_lossless,
+        lossless_max_ratio=lossless_max_ratio,
+        lossless_skip_below_kbps=lossless_skip_below_kbps,
         nvenc_cq=nvenc_cq,
         qsv_global_quality=qsv_global_quality,
         vaapi_qp=vaapi_qp,

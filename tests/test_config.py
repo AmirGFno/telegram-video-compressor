@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from compressor.config import ConfigError, load_settings
+from compressor.config import ConfigError, Settings, load_settings
 
 
 def test_minimal_settings(clean_env: None) -> None:
@@ -94,3 +94,32 @@ def test_temp_dir_expansion(clean_env: None, monkeypatch: pytest.MonkeyPatch) ->
     settings = load_settings()
     assert settings.temp_dir is not None
     assert str(settings.temp_dir) == "/var/tmp/videos"
+
+
+def test_lossless_cap_defaults(settings: Settings) -> None:
+    assert settings.lossless_max_ratio == 0.75
+    assert settings.lossless_skip_below_kbps == 450
+
+
+def test_lossless_cap_is_configurable(clean_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LOSSLESS_MAX_RATIO", "0.6")
+    monkeypatch.setenv("LOSSLESS_SKIP_BELOW_KBPS", "800")
+    loaded = load_settings()
+    assert loaded.lossless_max_ratio == 0.6
+    assert loaded.lossless_skip_below_kbps == 800
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("LOSSLESS_MAX_RATIO", "1.5"),
+        ("LOSSLESS_MAX_RATIO", "abc"),
+        ("LOSSLESS_SKIP_BELOW_KBPS", "-1"),
+    ],
+)
+def test_invalid_lossless_cap_settings(
+    clean_env: None, monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ConfigError):
+        load_settings()
