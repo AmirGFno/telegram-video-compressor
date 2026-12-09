@@ -85,3 +85,49 @@ class Throttle:
             self._last = now
             return True
         return False
+
+
+# ---------------------------------------------------------------------------
+# user-typed time ranges (video trimming)
+# ---------------------------------------------------------------------------
+
+_TIME_TOKEN = re.compile(r"^(?:(\d{1,3}):)?(\d{1,3}):(\d{1,2}(?:\.\d+)?)$")
+_PLAIN_SECONDS = re.compile(r"^\d{1,6}(?:\.\d+)?$")
+_RANGE_SPLIT = re.compile(r"\s*[,;؛،\-\u2013\u2014]\s*|\s+")
+
+
+def parse_timestamp(text: str) -> float | None:
+    """Parse ``90``, ``90.5``, ``1:30`` or ``1:02:03`` into seconds."""
+    token = text.strip()
+    if not token:
+        return None
+    if _PLAIN_SECONDS.match(token):
+        return float(token)
+    match = _TIME_TOKEN.match(token)
+    if match is None:
+        return None
+    hours, minutes, seconds = match.groups()
+    value = int(minutes) * 60 + float(seconds)
+    if hours is not None:
+        value += int(hours) * 3600
+    return value
+
+
+def parse_time_range(text: str) -> tuple[float, float] | None:
+    """Parse ``"00:30 01:20"`` (or ``"30-80"``) into ``(start, end)``.
+
+    Returns ``None`` when the text is not exactly two timestamps with
+    ``start < end`` — the caller then asks the user again.
+    """
+    raw = (text or "").strip()
+    if raw.startswith(("-", "\u2013", "\u2014", "+")):
+        return None  # a leading sign is never part of a range
+    parts = [part for part in _RANGE_SPLIT.split(raw) if part]
+    if len(parts) != 2:  # a range always has exactly two ends
+        return None
+    start, end = parse_timestamp(parts[0]), parse_timestamp(parts[1])
+    if start is None or end is None:
+        return None
+    if start >= end:
+        return None
+    return start, end

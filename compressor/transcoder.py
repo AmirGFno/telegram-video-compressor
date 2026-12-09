@@ -48,6 +48,7 @@ class Plan:
     command: list[str]
     description: str
     target_height: int | None  # set when the video is downscaled
+    expected_seconds: float | None = None  # output length, when it differs
 
 
 @dataclass(frozen=True)
@@ -437,6 +438,117 @@ def build_plan(
         command=command,
         description=description,
         target_height=scaled_to,
+    )
+
+
+# ---------------------------------------------------------------------------
+# trimming
+# ---------------------------------------------------------------------------
+
+
+def format_timestamp(seconds: float) -> str:
+    """``95.4`` → ``01:35`` (rounded down, trimmed to what users type)."""
+    total = max(0, int(seconds))
+    hours, rest = divmod(total, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def _trim_copy_safe(info: VideoInfo) -> bool:
+    """Can the range be cut without re-encoding?"""
+    if not info.has_video:
+        return False
+    if info.v_codec != "h264":
+        return False
+    return info.a_codec in (None, "aac", "mp3")
+
+
+def build_trim_plan(
+    info: VideoInfo,
+    settings: Settings,
+    *,
+    input_path: str | Path,
+    output_path: str | Path,
+    start: float,
+    end: float,
+) -> Plan:
+    """Build the ffmpeg command that cuts ``[start, end)`` out of the input.
+
+    H.264/AAC sources are stream-copied: instant and bit-exact.  Everything
+    else is re-encoded with the same quality-preserving settings as the
+    "no quality loss" mode (native resolution, capped bitrate) so the clip
+    stays playable in an MP4 container.
+    """
+    input_path = str(input_path)
+    output_path = str(output_path)
+    start = max(0.0, start)
+    duration = max(0.1, end - start)
+
+    head = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
+    maps = ["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
+    mux = ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]
+    # -ss before -i seeks by keyframe (fast); -t then limits the duration.
+    seek = ["-ss", f"{start:.3f}", "-t", f"{duration:.3f}"]
+    range_text = f"{format_timestamp(start)} – {format_timestamp(end)}"
+
+    if _trim_copy_safe(info):
+        command = (
+            [settings.ffmpeg_path]
+            + head
+            + seek
+            + ["-i", input_path]
+            + maps
+            + ["-c", "copy", "-avoid_negative_ts", "make_zero"]
+            + mux
+            + [output_path]
+        )
+        return Plan(
+            mode="copy",
+            command=command,
+            description=f"برش {range_text} — بدون بازکدگذاری",
+            target_height=None,
+            expected_seconds=duration,
+        )
+
+    video_args = [
+        "-c:v",
+        "libx264",
+        "-preset",
+        settings.x264_preset,
+        "-crf",
+        str(settings.crf_lossless),
+        "-pix_fmt",
+        "yuv420p",
+    ]
+    cap_kbps = _lossless_cap_kbps(info, settings)
+    if cap_kbps:
+        video_args += ["-maxrate", f"{cap_kbps}k", "-bufsize", f"{cap_kbps * 2}k"]
+    if info.a_codec is None:
+        audio_args = ["-an"]
+    elif info.a_codec in ("aac", "mp3"):
+        audio_args = ["-c:a", "copy"]
+    else:
+        audio_args = ["-c:a", "aac", "-b:a", settings.audio_bitrate]
+
+    command = (
+        [settings.ffmpeg_path]
+        + head
+        + seek
+        + ["-i", input_path]
+        + maps
+        + video_args
+        + audio_args
+        + mux
+        + [output_path]
+    )
+    return Plan(
+        mode="transcode",
+        command=command,
+        description=f"برش {range_text} — x264 (بدون افت کیفیت)",
+        target_height=None,
+        expected_seconds=duration,
     )
 
 

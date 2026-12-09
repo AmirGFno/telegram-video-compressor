@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import shutil
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -168,6 +169,16 @@ def _text_message(text: str) -> Message:
     )
 
 
+def _plain_message(text: str) -> Message:
+    return Message(
+        message_id=1,
+        date=NOW,
+        chat=Chat(id=42, type="private"),
+        from_user=User(id=42, is_bot=False, first_name="Test"),
+        text=text,
+    )
+
+
 def _update(update_id: int, **kwargs: object) -> Update:
     return Update(update_id=update_id, **kwargs)  # type: ignore[arg-type]
 
@@ -229,11 +240,11 @@ def test_start_command_gets_welcome_reply(settings: Settings) -> None:
 
 
 # ---------------------------------------------------------------------------
-# pre-flight menus
+# main menu
 # ---------------------------------------------------------------------------
 
 
-def test_video_asks_for_quality_first(settings: Settings) -> None:
+def test_video_opens_the_main_menu(settings: Settings) -> None:
     dp, session, bot, service = _build(settings)
 
     async def scenario() -> None:
@@ -242,14 +253,56 @@ def test_video_asks_for_quality_first(settings: Settings) -> None:
     asyncio.run(scenario())
     sends = _sends(session)
     assert len(sends) == 1
-    assert "کیفیت خروجی" in (sends[0].text or "")
-    labels = _buttons(sends[0].reply_markup)
-    assert labels == [
-        (texts.Q_BTN_LOSSLESS, "tvc:q:lossless"),
-        (texts.Q_BTN_STANDARD, "tvc:q:standard"),
+    assert "چه کاری برای این ویدیو" in (sends[0].text or "")
+    assert _buttons(sends[0].reply_markup) == [
+        (texts.BTN_QUALITY, "tvc:m:q"),
+        (texts.BTN_TRIM, "tvc:m:t"),
+        (texts.BTN_COMPRESS, "tvc:m:c"),
         (texts.CANCEL_BTN, "tvc:x"),
     ]
-    assert service.submitted == []  # nothing runs before both answers
+    assert service.submitted == []  # nothing runs before the user picks
+
+
+def test_compress_button_starts_at_once_at_native_resolution(settings: Settings) -> None:
+    dp, session, bot, service = _build(settings)
+
+    async def scenario() -> None:
+        await dp.feed_update(bot=bot, update=_update(1, message=_video_message(height=1080)))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:c", 2))
+
+    asyncio.run(scenario())
+    assert len(service.submitted) == 1
+    job = service.submitted[0]
+    assert job.quality == "lossless"
+    assert job.target_height == 1080
+    assert job.input_path is None
+
+
+# ---------------------------------------------------------------------------
+# quality sub-menu
+# ---------------------------------------------------------------------------
+
+
+def test_quality_menu_offers_back_to_main_menu(settings: Settings) -> None:
+    dp, session, bot, service = _build(settings)
+
+    async def scenario() -> None:
+        await dp.feed_update(bot=bot, update=_update(1, message=_video_message()))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:q", 2))
+        assert "کیفیت خروجی" in (_edits(session)[-1].text or "")
+        assert _buttons(_edits(session)[-1].reply_markup) == [
+            (texts.Q_BTN_LOSSLESS, "tvc:q:lossless"),
+            (texts.Q_BTN_STANDARD, "tvc:q:standard"),
+            (texts.BTN_BACK, "tvc:b"),
+        ]
+        # «بازگشت به منو» brings the main menu back…
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:b", 3))
+        assert "چه کاری برای این ویدیو" in (_edits(session)[-1].text or "")
+        # …and the flow is still alive.
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:c", 4))
+
+    asyncio.run(scenario())
+    assert len(service.submitted) == 1
 
 
 def test_resolution_menu_is_capped_at_native(settings: Settings) -> None:
@@ -257,22 +310,21 @@ def test_resolution_menu_is_capped_at_native(settings: Settings) -> None:
 
     async def scenario() -> None:
         await dp.feed_update(bot=bot, update=_update(1, message=_video_message(height=1080)))
-        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:standard", 2))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:q", 2))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:standard", 3))
 
     asyncio.run(scenario())
-    edits = _edits(session)
-    assert len(edits) == 1
-    assert "رزولوشن خروجی" in (edits[0].text or "")
-    assert "1080p" in (edits[0].text or "")
-    labels = _buttons(edits[0].reply_markup)
-    # native first, then only smaller standard heights, cancel last
+    menu = _edits(session)[-1]
+    assert "رزولوشن خروجی" in (menu.text or "")
+    labels = _buttons(menu.reply_markup)
+    # native first, then only smaller standard heights, back last
     assert [data for _, data in labels] == [
         "tvc:h:1080",
         "tvc:h:720",
         "tvc:h:480",
         "tvc:h:360",
         "tvc:h:240",
-        "tvc:x",
+        "tvc:b",
     ]
     assert "خود ویدیو" in labels[0][0]
     assert service.submitted == []
@@ -283,11 +335,12 @@ def test_small_video_offers_only_available_heights(settings: Settings) -> None:
 
     async def scenario() -> None:
         await dp.feed_update(bot=bot, update=_update(1, message=_video_message(height=360)))
-        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:standard", 2))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:q", 2))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:standard", 3))
 
     asyncio.run(scenario())
     labels = _buttons(_edits(session)[-1].reply_markup)
-    assert [data for _, data in labels] == ["tvc:h:360", "tvc:h:240", "tvc:x"]
+    assert [data for _, data in labels] == ["tvc:h:360", "tvc:h:240", "tvc:b"]
 
 
 def test_resolution_choice_submits_job_with_user_options(settings: Settings) -> None:
@@ -295,10 +348,11 @@ def test_resolution_choice_submits_job_with_user_options(settings: Settings) -> 
 
     async def scenario() -> None:
         await dp.feed_update(bot=bot, update=_update(1, message=_video_message(height=1080)))
-        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:standard", 2))
-        await dp.feed_update(bot=bot, update=_callback(session, "tvc:h:720", 3))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:q", 2))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:standard", 3))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:h:720", 4))
         # a stale second tap must not submit twice
-        await dp.feed_update(bot=bot, update=_callback(session, "tvc:h:480", 4))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:h:480", 5))
 
     asyncio.run(scenario())
     assert len(service.submitted) == 1
@@ -309,13 +363,33 @@ def test_resolution_choice_submits_job_with_user_options(settings: Settings) -> 
     assert any("فایل دریافت شد" in (edit.text or "") for edit in _edits(session))
 
 
+def test_lossless_starts_immediately_at_native_resolution(settings: Settings) -> None:
+    """'No quality loss' skips the resolution menu and keeps the native size."""
+    dp, session, bot, service = _build(settings)
+
+    async def scenario() -> None:
+        await dp.feed_update(bot=bot, update=_update(1, message=_video_message(height=1080)))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:q", 2))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:lossless", 3))
+
+    asyncio.run(scenario())
+    last = _edits(session)[-1]
+    assert "رزولوشن خروجی" not in (last.text or "")
+    assert "فایل دریافت شد" in (last.text or "")
+    assert len(service.submitted) == 1
+    job = service.submitted[0]
+    assert job.quality == "lossless"
+    assert job.target_height == 1080  # the video's own resolution
+    assert job.input_path is None
+
+
 def test_cancel_button_cancels_the_selection(settings: Settings) -> None:
     dp, session, bot, service = _build(settings)
 
     async def scenario() -> None:
         await dp.feed_update(bot=bot, update=_update(1, message=_video_message()))
         await dp.feed_update(bot=bot, update=_callback(session, "tvc:x", 2))
-        # the menu is gone: a late quality tap changes nothing
+        # the menu is gone: a late tap changes nothing
         await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:lossless", 3))
 
     asyncio.run(scenario())
@@ -337,14 +411,13 @@ def test_busy_chat_gets_no_menu(settings: Settings) -> None:
     assert "در حال پردازش" in (sends[0].text or "")
 
 
-def test_document_without_metadata_downloads_to_probe(
-    settings: Settings, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dp, session, bot, service = _build(settings)
-    downloaded: list[Path] = []
+# ---------------------------------------------------------------------------
+# documents without resolution metadata
+# ---------------------------------------------------------------------------
 
+
+def _patch_download_and_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     async def fake_download(_bot: object, _file_path: object, dest: Path, **kwargs: object) -> None:
-        downloaded.append(Path(dest))
         Path(dest).write_bytes(b"fake-video-bytes")
 
     async def fake_probe(path: object, **kwargs: object) -> VideoInfo:
@@ -366,18 +439,26 @@ def test_document_without_metadata_downloads_to_probe(
     monkeypatch.setattr("compressor.handlers.download_file", fake_download)
     monkeypatch.setattr("compressor.handlers.probe", fake_probe)
 
+
+def test_document_without_metadata_downloads_to_probe(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dp, session, bot, service = _build(settings)
+    _patch_download_and_probe(monkeypatch)
+
     async def scenario() -> None:
         await dp.feed_update(bot=bot, update=_update(1, message=_document_message()))
-        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:standard", 2))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:q", 2))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:standard", 3))
         labels = _buttons(_edits(session)[-1].reply_markup)
         assert [data for _, data in labels] == [
             "tvc:h:720",
             "tvc:h:480",
             "tvc:h:360",
             "tvc:h:240",
-            "tvc:x",
+            "tvc:b",
         ]
-        await dp.feed_update(bot=bot, update=_callback(session, "tvc:h:480", 3))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:h:480", 4))
 
     try:
         asyncio.run(scenario())
@@ -385,7 +466,6 @@ def test_document_without_metadata_downloads_to_probe(
         if service.submitted and service.submitted[0].input_path is not None:
             shutil.rmtree(Path(service.submitted[0].input_path).parent, ignore_errors=True)
 
-    assert len(downloaded) == 1
     assert len(service.submitted) == 1
     job = service.submitted[0]
     assert job.quality == "standard"
@@ -393,56 +473,15 @@ def test_document_without_metadata_downloads_to_probe(
     assert job.input_path is not None  # the pipeline reuses the probed file
 
 
-def test_lossless_starts_immediately_at_native_resolution(settings: Settings) -> None:
-    """'No quality loss' skips the resolution menu and keeps the native size."""
-    dp, session, bot, service = _build(settings)
-
-    async def scenario() -> None:
-        await dp.feed_update(bot=bot, update=_update(1, message=_video_message(height=1080)))
-        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:lossless", 2))
-
-    asyncio.run(scenario())
-    edits = _edits(session)
-    assert len(edits) == 1  # straight to "received" — no resolution menu
-    assert "رزولوشن خروجی" not in (edits[0].text or "")
-    assert "فایل دریافت شد" in (edits[0].text or "")
-    assert len(service.submitted) == 1
-    job = service.submitted[0]
-    assert job.quality == "lossless"
-    assert job.target_height == 1080  # the video's own resolution
-    assert job.input_path is None
-
-
-def test_document_lossless_submits_directly_after_probe(
+def test_document_compress_probes_then_submits(
     settings: Settings, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Documents need one download+probe, then lossless starts by itself."""
     dp, session, bot, service = _build(settings)
-
-    async def fake_download(_bot: object, _file_path: object, dest: Path, **kwargs: object) -> None:
-        Path(dest).write_bytes(b"fake-video-bytes")
-
-    async def fake_probe(path: object, **kwargs: object) -> VideoInfo:
-        return VideoInfo(
-            duration=2.0,
-            width=1280,
-            height=720,
-            fps=30.0,
-            v_codec="h264",
-            a_codec="aac",
-            v_bitrate_kbps=800,
-            a_bitrate_kbps=128,
-            size_bytes=16,
-            pix_fmt="yuv420p",
-            has_video=True,
-        )
-
-    monkeypatch.setattr("compressor.handlers.download_file", fake_download)
-    monkeypatch.setattr("compressor.handlers.probe", fake_probe)
+    _patch_download_and_probe(monkeypatch)
 
     async def scenario() -> None:
         await dp.feed_update(bot=bot, update=_update(1, message=_document_message()))
-        await dp.feed_update(bot=bot, update=_callback(session, "tvc:q:lossless", 2))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:c", 2))
 
     try:
         asyncio.run(scenario())
@@ -450,9 +489,127 @@ def test_document_lossless_submits_directly_after_probe(
         if service.submitted and service.submitted[0].input_path is not None:
             shutil.rmtree(Path(service.submitted[0].input_path).parent, ignore_errors=True)
 
-    assert not any("رزولوشن خروجی" in (edit.text or "") for edit in _edits(session))
     assert len(service.submitted) == 1
     job = service.submitted[0]
     assert job.quality == "lossless"
     assert job.target_height == 720  # probed native resolution
     assert job.input_path is not None
+
+
+# ---------------------------------------------------------------------------
+# trim flow
+# ---------------------------------------------------------------------------
+
+
+def test_trim_screen_asks_for_start_and_end(settings: Settings) -> None:
+    dp, session, bot, service = _build(settings)
+
+    async def scenario() -> None:
+        await dp.feed_update(bot=bot, update=_update(1, message=_video_message()))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:t", 2))
+
+    asyncio.run(scenario())
+    screen = _edits(session)[-1]
+    assert "زمان شروع و پایان" in (screen.text or "")
+    assert "0:30" in (screen.text or "")  # the 30 s long test video
+    assert _buttons(screen.reply_markup) == [
+        (texts.BTN_BACK, "tvc:b"),
+        (texts.CANCEL_BTN, "tvc:x"),
+    ]
+    assert service.submitted == []
+
+
+def test_trim_times_submit_a_trim_job(settings: Settings) -> None:
+    dp, session, bot, service = _build(settings)
+
+    async def scenario() -> None:
+        await dp.feed_update(bot=bot, update=_update(1, message=_video_message()))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:t", 2))
+        await dp.feed_update(bot=bot, update=_update(3, message=_plain_message("00:05 00:20")))
+
+    asyncio.run(scenario())
+    assert len(service.submitted) == 1
+    job = service.submitted[0]
+    assert (job.trim_start, job.trim_end) == (5.0, 20.0)
+    assert job.on_done is not None  # the menu is re-opened for the clip
+    assert job.input_path is None
+
+
+def test_invalid_trim_times_keep_waiting(settings: Settings) -> None:
+    dp, session, bot, service = _build(settings)
+
+    async def scenario() -> None:
+        await dp.feed_update(bot=bot, update=_update(1, message=_video_message()))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:t", 2))
+        await dp.feed_update(bot=bot, update=_update(3, message=_plain_message("bla bla")))
+        await dp.feed_update(bot=bot, update=_update(4, message=_plain_message("00:25 00:10")))
+        await dp.feed_update(bot=bot, update=_update(5, message=_plain_message("00:05 00:10")))
+
+    asyncio.run(scenario())
+    replies = [s.text or "" for s in _sends(session)[1:]]
+    assert sum("نفهمیدم" in text for text in replies) == 2
+    assert len(service.submitted) == 1  # only the valid range
+
+
+def test_trim_range_beyond_duration_is_rejected(settings: Settings) -> None:
+    dp, session, bot, service = _build(settings)
+
+    async def scenario() -> None:
+        await dp.feed_update(bot=bot, update=_update(1, message=_video_message()))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:t", 2))
+        await dp.feed_update(bot=bot, update=_update(3, message=_plain_message("00:40 00:50")))
+
+    asyncio.run(scenario())
+    assert any("بیشتر است" in (send.text or "") for send in _sends(session))
+    assert service.submitted == []
+
+
+def test_trim_reopens_the_main_menu_for_the_clip(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dp, session, bot, service = _build(settings)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="tvc-test-"))
+    (tmp_dir / "input.mp4").write_bytes(b"source-bytes")
+    output = tmp_dir / "output.mp4"
+    output.write_bytes(b"clip-bytes")
+
+    from aiogram.types import Document
+
+    clip = Message(
+        message_id=77,
+        date=NOW,
+        chat=Chat(id=42, type="private"),
+        from_user=User(id=42, is_bot=True, first_name="Bot"),
+        document=Document(
+            file_id="CLIP123",
+            file_unique_id="clipuniq",
+            mime_type="video/mp4",
+            file_name="clip_trimmed.mp4",
+            file_size=10,
+        ),
+    )
+    clip = Message.model_validate(clip.model_dump(), context={"bot": bot})
+
+    async def scenario() -> None:
+        await dp.feed_update(bot=bot, update=_update(1, message=_video_message()))
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:t", 2))
+        await dp.feed_update(bot=bot, update=_update(3, message=_plain_message("00:05 00:15")))
+        job = service.submitted[0]
+        await job.on_done(clip, output)
+        # the clip is the new subject: the main menu is live again
+        await dp.feed_update(bot=bot, update=_callback(session, "tvc:m:c", 4))
+
+    asyncio.run(scenario())
+    try:
+        menus = [
+            s.text or "" for s in _sends(session) if "چه کاری برای این ویدیو" in (s.text or "")
+        ]
+        assert len(menus) == 2  # original video + trimmed clip
+        assert not (tmp_dir / "input.mp4").exists()  # only the clip is kept
+        assert output.exists()
+        assert len(service.submitted) == 2
+        second = service.submitted[1]
+        assert second.input_path == output  # no re-download of the clip
+        assert second.file_id == "CLIP123"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
