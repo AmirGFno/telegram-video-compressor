@@ -7,7 +7,6 @@ from compressor.hardware import Encoder
 from compressor.transcoder import (
     VideoInfo,
     build_plan,
-    build_trim_plan,
     format_timestamp,
     parse_ffprobe_output,
 )
@@ -357,48 +356,48 @@ def test_lossless_remuxes_sources_that_are_already_tiny(settings: Settings) -> N
 
 
 # ---------------------------------------------------------------------------
-# trimming
+# trimming (a setting of the compression job, not a separate action)
 # ---------------------------------------------------------------------------
 
 
-def make_trim_plan(info: VideoInfo, settings: Settings, **kwargs):
-    return build_trim_plan(
-        info,
-        settings,
-        input_path="/tmp/input.mp4",
-        output_path="/tmp/out.mp4",
-        start=kwargs.pop("start", 5.0),
-        end=kwargs.pop("end", 15.0),
-        **kwargs,
-    )
-
-
-def test_trim_h264_is_stream_copied(settings: Settings) -> None:
-    plan = make_trim_plan(make_info(), settings)
+def test_trim_seeks_and_limits_the_clip(settings: Settings) -> None:
+    plan = make_plan(make_info(), settings, quality="lossless", trim_start=5.0, trim_end=15.0)
     cmd = plan.command
-    assert plan.mode == "copy"
     assert cmd[cmd.index("-ss") + 1] == "5.000"
     assert cmd[cmd.index("-t") + 1] == "10.000"  # duration, not the end timestamp
-    assert cmd[cmd.index("-c") + 1] == "copy"
-    assert "-c:v" not in cmd
-    assert "برش" in plan.description
-    assert plan.expected_seconds == 10.0
+    assert "برش 00:05 – 00:15" in plan.description
+    assert plan.expected_seconds == 10.0  # progress uses the clip length
 
 
-def test_trim_re_encodes_unsupported_codecs(settings: Settings) -> None:
-    plan = make_trim_plan(make_info(v_codec="vp9", a_codec="opus", v_bitrate_kbps=2000), settings)
+def test_trim_never_uses_the_remux_shortcut(settings: Settings) -> None:
+    # A compact h264 file would be remuxed untouched without a trim…
+    info = make_info(height=720, width=1280, v_bitrate_kbps=900)
+    assert make_plan(info, settings).mode == "copy"
+    # …but «فشرده‌سازی» after a trim always really compresses the clip.
+    trimmed = make_plan(info, settings, quality="lossless", trim_start=1.0, trim_end=4.0)
+    assert trimmed.mode == "transcode"
+    assert trimmed.command[trimmed.command.index("-c:v") + 1] == "libx264"
+
+
+def test_trim_honours_quality_and_resolution(settings: Settings) -> None:
+    plan = make_plan(
+        make_info(),
+        settings,
+        quality="standard",
+        target_height=480,
+        trim_start=0.0,
+        trim_end=30.0,
+    )
     cmd = plan.command
-    assert plan.mode == "transcode"
-    assert cmd[cmd.index("-c:v") + 1] == "libx264"
-    assert cmd[cmd.index("-crf") + 1] == str(settings.crf_lossless)
-    assert cmd[cmd.index("-maxrate") + 1] == f"{int(2000 * settings.lossless_max_ratio)}k"
-    assert plan.target_height is None  # trimming never rescales
+    assert cmd[cmd.index("-crf") + 1] == str(settings.crf)
+    assert "scale=-2:480" in cmd[cmd.index("-vf") + 1]
+    assert plan.target_height == 480
 
 
-def test_trim_seek_is_clamped_to_zero(settings: Settings) -> None:
-    plan = make_trim_plan(make_info(), settings, start=-4.0, end=6.0)
-    assert plan.command[plan.command.index("-ss") + 1] == "0.000"
-    assert plan.expected_seconds == 6.0
+def test_no_trim_means_no_seek(settings: Settings) -> None:
+    plan = make_plan(make_info(), settings, quality="lossless")
+    assert "-ss" not in plan.command
+    assert plan.expected_seconds is None
 
 
 def test_format_timestamp_for_captions() -> None:

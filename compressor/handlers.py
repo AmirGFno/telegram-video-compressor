@@ -1,12 +1,12 @@
 """Telegram handlers: the main menu, commands and incoming videos.
 
-Every video opens a small menu instead of jumping straight into a job:
+A video opens one menu.  Everything except the last button only records a
+setting — nothing is processed until the user presses «⚡ فشرده‌سازی»:
 
-    main menu
-      ├── ⚡ فشرده‌سازی        → the bot picks everything and starts at once
-      ├── 🎚 تغییر کیفیت      → quality sub-menu → (resolution sub-menu) → start
-      ├── ✂️ برش ویدیو        → the bot asks for start/end, cuts, and re-opens
-      │                        the main menu for the freshly cut clip
+    main menu (shows the current settings)
+      ├── 🎚 تغییر کیفیت   → quality → (resolution) → back to the menu
+      ├── ✂️ برش ویدیو     → asks for start/end → back to the menu
+      ├── ⚡ فشرده‌سازی     → runs the job with the collected settings
       └── ✖️ انصراف
 
 Messages are sent with HTML parse mode; every dynamic value that comes from
@@ -39,7 +39,7 @@ from .config import Settings
 from .downloader import download_file
 from .exceptions import CompressorError, JobCancelled
 from .jobs import CompressionService, Job, input_suffix
-from .transcoder import probe
+from .transcoder import format_timestamp, probe
 from .utils import (
     Throttle,
     human_size,
@@ -74,7 +74,7 @@ _CALLBACK_PREFIX = "tvc"
 _QUALITY_LOSSLESS = "lossless"
 _QUALITY_STANDARD = "standard"
 
-# Screens of the pre-flight flow.
+# Screens of the menu flow.
 SCREEN_MAIN = "main"
 SCREEN_QUALITY = "quality"
 SCREEN_RESOLUTION = "resolution"
@@ -108,7 +108,7 @@ def resolution_options(native_height: int) -> list[int]:
 
 @dataclass
 class _Pending:
-    """A video waiting for the user's next menu choice."""
+    """A video sitting on the menu together with the settings collected so far."""
 
     status: Message  # the menu message; later becomes the job status
     source: Message  # the video message the flow started from
@@ -119,8 +119,11 @@ class _Pending:
     height: int | None
     duration: float | None = None
     screen: str = SCREEN_MAIN
-    quality: str | None = None
-    local_path: Path | None = None  # set once downloaded / after a trim
+    quality: str | None = None  # None → the bot decides (lossless)
+    target_height: int | None = None  # None → settings.max_height
+    trim_start: float | None = None
+    trim_end: float | None = None
+    local_path: Path | None = None  # set once downloaded for probing
     tmp_dir: Path | None = None
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -180,6 +183,22 @@ def setup_handlers(dp: Router, service: CompressionService, settings: Settings) 
     # screens
     # ------------------------------------------------------------------
 
+    def _quality_label(item: _Pending) -> str:
+        if item.quality is None:
+            return texts.QUALITY_AUTO
+        if item.quality == _QUALITY_LOSSLESS:
+            return texts.QUALITY_LOSSLESS
+        height = item.target_height or settings.max_height
+        return texts.quality_standard(height)
+
+    def _trim_label(item: _Pending) -> str:
+        if item.trim_start is None or item.trim_end is None:
+            return texts.TRIM_WHOLE
+        return (
+            f"{format_timestamp(item.trim_start)} – {format_timestamp(item.trim_end)}"
+            f" ({format_timestamp(item.trim_end - item.trim_start)})"
+        )
+
     def _screen_content(item: _Pending, screen: str) -> tuple[str, InlineKeyboardMarkup]:
         if screen == SCREEN_QUALITY:
             return texts.ask_quality(), _quality_markup()
@@ -187,11 +206,13 @@ def setup_handlers(dp: Router, service: CompressionService, settings: Settings) 
             return texts.ask_resolution(item.height), _resolution_markup(item.height)
         if screen == SCREEN_TRIM:
             length = human_time(item.duration) if item.duration else None
-            return texts.ask_trim(length or None), _trim_markup()
+            return texts.ask_trim(length), _trim_markup()
         return (
             texts.main_menu(
                 name=html.escape(safe_filename(item.file_name)),
                 size=human_size(item.file_size),
+                quality=_quality_label(item),
+                trim=_trim_label(item),
             ),
             _main_markup(),
         )
@@ -219,12 +240,10 @@ def setup_handlers(dp: Router, service: CompressionService, settings: Settings) 
     # probing + submitting
     # ------------------------------------------------------------------
 
-    async def _probe_dimensions(chat_id: int, item: _Pending, *, submit: bool = False) -> None:
-        """Make sure the resolution is known before a menu or a job needs it.
+    async def _ensure_local(chat_id: int, item: _Pending) -> bool:
+        """Download (once) and probe when Telegram did not tell us the details.
 
-        Video messages carry width/height in their metadata; documents (and
-        anything else) do not, so the file is downloaded once and probed.  The
-        download is kept for the job — it is never fetched twice.
+        Returns ``True`` when the pending item has width/height/duration.
         """
         try:
             if item.local_path is None or not item.local_path.exists():
@@ -273,32 +292,26 @@ def setup_handlers(dp: Router, service: CompressionService, settings: Settings) 
                 if _forget(chat_id, item):
                     with contextlib.suppress(TelegramAPIError):
                         await item.status.edit_text(texts.NO_VIDEO)
-                return
+                return False
             item.width, item.height = info.width, info.height
             if item.duration is None:
                 item.duration = info.duration
-            if pending.get(chat_id) is not item:
-                return
-            if submit:
-                await _enqueue(chat_id, item, _QUALITY_LOSSLESS, item.height)
-            else:
-                await _show(item, SCREEN_RESOLUTION)
+            return pending.get(chat_id) is item
         except JobCancelled:
             # The cancel path (button or /cancel) already updated the UI.
             _forget(chat_id, item)
+            return False
         except Exception as exc:  # noqa: BLE001 - one place must guard the menu flow
             log.warning("could not probe pending video for chat %s: %s", chat_id, exc)
             if _forget(chat_id, item):
                 with contextlib.suppress(TelegramAPIError):
                     await item.status.edit_text(texts.ERROR_DOWNLOAD)
+            return False
 
-    async def _enqueue(
-        chat_id: int,
-        item: _Pending,
-        quality: str,
-        height: int,
-    ) -> None:
-        """Hand the pending video to the compression queue."""
+    async def _enqueue(chat_id: int, item: _Pending) -> None:
+        """Start the job with every setting collected on the menu."""
+        quality = item.quality or _QUALITY_LOSSLESS
+        height = item.target_height if quality == _QUALITY_STANDARD else item.height
         display_name = html.escape(safe_filename(item.file_name))
         size_text = human_size(item.file_size)
         try:
@@ -316,6 +329,8 @@ def setup_handlers(dp: Router, service: CompressionService, settings: Settings) 
             status=item.status,
             quality=quality,
             target_height=height,
+            trim_start=item.trim_start,
+            trim_end=item.trim_end,
             input_path=item.local_path,
             cancel_event=item.cancel_event,
         )
@@ -331,97 +346,35 @@ def setup_handlers(dp: Router, service: CompressionService, settings: Settings) 
                 log.debug("could not show queue position: %s", exc)
 
     async def _start_compression(chat_id: int, item: _Pending) -> None:
-        """'فشرده‌سازی': no more questions, the bot decides and starts."""
-        item.quality = _QUALITY_LOSSLESS
-        if item.height:
-            await _enqueue(chat_id, item, _QUALITY_LOSSLESS, item.height)
-        else:
-            await _probe_dimensions(chat_id, item, submit=True)
+        """«⚡ فشرده‌سازی»: the only button that actually runs a job."""
+        quality = item.quality or _QUALITY_LOSSLESS
+        if (
+            quality != _QUALITY_STANDARD
+            and not item.height
+            and not await _ensure_local(chat_id, item)
+        ):
+            return  # the native height is needed: probe first
+        await _enqueue(chat_id, item)
 
-    async def _reopen_after_trim(
-        chat_id: int,
-        sent: Message,
-        output_path: Path,
-        *,
-        width: int | None,
-        height: int | None,
-        duration: float,
-    ) -> None:
-        """Keep only the clip on disk and show the main menu for it."""
-        tmp_dir = output_path.parent
-        for path in list(tmp_dir.iterdir()):
-            if path == output_path:
-                continue
-            if path.is_dir():
-                shutil.rmtree(path, ignore_errors=True)
-            else:
-                with contextlib.suppress(OSError):
-                    path.unlink()
-
-        extracted = extract_video(sent)
-        if extracted is None:
-            log.warning("trimmed clip for chat %s had no file metadata", chat_id)
+    async def _store_trim(chat_id: int, item: _Pending, text: str) -> None:
+        """Validate the range the user typed and remember it as a setting."""
+        parsed = parse_time_range(text)
+        if parsed is None:
+            await item.status.answer(texts.TRIM_INVALID)
             return
-        file_id, file_name, file_size = extracted
-        size = file_size or output_path.stat().st_size
-        status = await sent.answer(
-            texts.main_menu(name=html.escape(safe_filename(file_name)), size=human_size(size)),
-            reply_markup=_main_markup(),
-        )
-        previous = pending.pop(chat_id, None)
-        if previous is not None:
-            _forget(chat_id, previous)
-        pending[chat_id] = _Pending(
-            status=status,
-            source=sent,
-            file_id=file_id,
-            file_name=file_name,
-            file_size=file_size or output_path.stat().st_size,
-            width=width,
-            height=height,
-            duration=duration,
-            local_path=output_path,
-            tmp_dir=tmp_dir,
-        )
-
-    async def _submit_trim(chat_id: int, item: _Pending, start: float, end: float) -> None:
-        display_name = html.escape(safe_filename(item.file_name))
-        try:
-            await item.status.edit_text(texts.received(display_name, human_size(item.file_size)))
-        except TelegramAPIError as exc:
-            log.debug("status edit skipped: %s", exc)
-
-        width, height = item.width, item.height
-        duration = end - start
-
-        async def after_trim(sent: Message, output_path: Path) -> None:
-            await _reopen_after_trim(
-                chat_id,
-                sent,
-                output_path,
-                width=width,
-                height=height,
-                duration=duration,
-            )
-
-        job = Job(
-            chat_id=chat_id,
-            message=item.source,
-            file_id=item.file_id,
-            file_name=item.file_name,
-            file_size=item.file_size,
-            status=item.status,
-            quality=_QUALITY_LOSSLESS,
-            target_height=None,
-            input_path=item.local_path,
-            trim_start=start,
-            trim_end=end,
-            cancel_event=item.cancel_event,
-            on_done=after_trim,
-        )
-        item.tmp_dir = None
-        pending.pop(chat_id, None)
-        await service.submit(job)
+        if item.duration is None and not await _ensure_local(chat_id, item):
+            return  # the range is validated against the real duration
+        start, end = parsed
+        if item.duration:
+            if start >= item.duration - 0.05:
+                await item.status.answer(texts.trim_out_of_range(human_time(item.duration)))
+                return
+            end = min(end, float(item.duration))
+        if end - start < 0.5:
+            await item.status.answer(texts.TRIM_INVALID)
+            return
+        item.trim_start, item.trim_end = start, end
+        await _show(item, SCREEN_MAIN)
 
     # ------------------------------------------------------------------
     # commands
@@ -542,16 +495,15 @@ def setup_handlers(dp: Router, service: CompressionService, settings: Settings) 
 
         if section == "q" and value in (_QUALITY_LOSSLESS, _QUALITY_STANDARD):
             item.quality = value
-            if value == _QUALITY_LOSSLESS:
-                # No resolution menu: the video keeps its own resolution.
-                if item.height:
-                    await _enqueue(chat_id, item, value, item.height)
-                else:
-                    await _probe_dimensions(chat_id, item, submit=True)
-            elif item.height:
+            item.target_height = None
+            if value == _QUALITY_STANDARD:
+                # Resolution is a sub-setting of "standard": documents need a
+                # probe before the ladder can be capped at the native height.
+                if not item.height and not await _ensure_local(chat_id, item):
+                    return
                 await _show(item, SCREEN_RESOLUTION)
             else:
-                await _probe_dimensions(chat_id, item)
+                await _show(item, SCREEN_MAIN)
             return
 
         if section == "h" and item.height is not None:
@@ -561,10 +513,12 @@ def setup_handlers(dp: Router, service: CompressionService, settings: Settings) 
                 return
             if height not in resolution_options(item.height):
                 return
-            await _enqueue(chat_id, item, item.quality or _QUALITY_STANDARD, height)
+            item.quality = _QUALITY_STANDARD
+            item.target_height = height
+            await _show(item, SCREEN_MAIN)
 
     # ------------------------------------------------------------------
-    # trim request (plain text: "00:30 01:20")
+    # trim input (plain text: "00:30 01:20")
     # ------------------------------------------------------------------
 
     @router.message(F.text & ~F.text.startswith("/"))
@@ -573,19 +527,6 @@ def setup_handlers(dp: Router, service: CompressionService, settings: Settings) 
         item = pending.get(chat_id)
         if item is None or item.screen != SCREEN_TRIM:
             return
-        parsed = parse_time_range(message.text or "")
-        if parsed is None:
-            await message.answer(texts.TRIM_INVALID)
-            return
-        start, end = parsed
-        if item.duration:
-            if start >= item.duration - 0.05:
-                await message.answer(texts.trim_out_of_range(human_time(item.duration)))
-                return
-            end = min(end, float(item.duration))
-        if end - start < 0.5:
-            await message.answer(texts.TRIM_INVALID)
-            return
-        await _submit_trim(chat_id, item, start, end)
+        await _store_trim(chat_id, item, message.text or "")
 
     dp.include_router(router)

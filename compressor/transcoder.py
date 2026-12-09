@@ -294,6 +294,8 @@ def build_plan(
     output_path: str | Path,
     quality: str = "standard",
     target_height: int | None = None,
+    trim_start: float | None = None,
+    trim_end: float | None = None,
 ) -> Plan:
     """Build the full ffmpeg command for this input.
 
@@ -303,16 +305,28 @@ def build_plan(
     :param target_height: maximum output height chosen by the user;
         ``None`` falls back to ``settings.max_height``.  The video is only
         scaled when it is larger — never upscaled.
+    :param trim_start: first second of the requested clip (``None`` = the
+        whole video).  Trimming always re-encodes: "compress" is one pass
+        that cuts *and* optimises, and cut points stay frame-accurate.
+    :param trim_end: last second of the requested clip.
     """
     input_path = str(input_path)
     output_path = str(output_path)
     effective_height = target_height or settings.max_height
+    trimming = trim_start is not None and trim_end is not None
+    clip_seconds: float | None = None
+    if trimming:
+        assert trim_start is not None and trim_end is not None
+        trim_start = max(0.0, trim_start)
+        clip_seconds = max(0.1, trim_end - trim_start)
 
     head = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
     maps = ["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
     mux = ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]
+    # -ss before -i seeks by keyframe (fast), -t limits the clip length.
+    seek = ["-ss", f"{trim_start:.3f}", "-t", f"{clip_seconds:.3f}"] if trimming else []
 
-    copy_allowed = _can_copy(info, settings, target_height=effective_height)
+    copy_allowed = not trimming and _can_copy(info, settings, target_height=effective_height)
     if copy_allowed and quality == _QUALITY_LOSSLESS:
         # A remux keeps the exact same bytes, so it never helps when the user
         # explicitly asked for the file to get smaller — unless the source is
@@ -427,22 +441,27 @@ def build_plan(
     else:
         audio_args = ["-c:a", "aac", "-b:a", settings.audio_bitrate]
 
-    command = [settings.ffmpeg_path] + head + input_args + ["-i", input_path] + maps
+    command = [settings.ffmpeg_path] + head + input_args + seek + ["-i", input_path] + maps
     if filters:
         command += ["-vf", ",".join(filters)]
     command += video_args + audio_args + mux + [output_path]
 
     description = quality_label if quality == "lossless" else f"{encoder.label} — {quality_label}"
+    if trimming:
+        assert trim_start is not None and trim_end is not None
+        range_text = f"{format_timestamp(trim_start)} – {format_timestamp(trim_end)}"
+        description = f"برش {range_text} — {description}"
     return Plan(
         mode="transcode",
         command=command,
         description=description,
         target_height=scaled_to,
+        expected_seconds=clip_seconds,
     )
 
 
 # ---------------------------------------------------------------------------
-# trimming
+# trimming helpers
 # ---------------------------------------------------------------------------
 
 
@@ -454,102 +473,6 @@ def format_timestamp(seconds: float) -> str:
     if hours:
         return f"{hours:02d}:{minutes:02d}:{secs:02d}"
     return f"{minutes:02d}:{secs:02d}"
-
-
-def _trim_copy_safe(info: VideoInfo) -> bool:
-    """Can the range be cut without re-encoding?"""
-    if not info.has_video:
-        return False
-    if info.v_codec != "h264":
-        return False
-    return info.a_codec in (None, "aac", "mp3")
-
-
-def build_trim_plan(
-    info: VideoInfo,
-    settings: Settings,
-    *,
-    input_path: str | Path,
-    output_path: str | Path,
-    start: float,
-    end: float,
-) -> Plan:
-    """Build the ffmpeg command that cuts ``[start, end)`` out of the input.
-
-    H.264/AAC sources are stream-copied: instant and bit-exact.  Everything
-    else is re-encoded with the same quality-preserving settings as the
-    "no quality loss" mode (native resolution, capped bitrate) so the clip
-    stays playable in an MP4 container.
-    """
-    input_path = str(input_path)
-    output_path = str(output_path)
-    start = max(0.0, start)
-    duration = max(0.1, end - start)
-
-    head = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
-    maps = ["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"]
-    mux = ["-movflags", "+faststart", "-progress", "pipe:1", "-nostats"]
-    # -ss before -i seeks by keyframe (fast); -t then limits the duration.
-    seek = ["-ss", f"{start:.3f}", "-t", f"{duration:.3f}"]
-    range_text = f"{format_timestamp(start)} – {format_timestamp(end)}"
-
-    if _trim_copy_safe(info):
-        command = (
-            [settings.ffmpeg_path]
-            + head
-            + seek
-            + ["-i", input_path]
-            + maps
-            + ["-c", "copy", "-avoid_negative_ts", "make_zero"]
-            + mux
-            + [output_path]
-        )
-        return Plan(
-            mode="copy",
-            command=command,
-            description=f"برش {range_text} — بدون بازکدگذاری",
-            target_height=None,
-            expected_seconds=duration,
-        )
-
-    video_args = [
-        "-c:v",
-        "libx264",
-        "-preset",
-        settings.x264_preset,
-        "-crf",
-        str(settings.crf_lossless),
-        "-pix_fmt",
-        "yuv420p",
-    ]
-    cap_kbps = _lossless_cap_kbps(info, settings)
-    if cap_kbps:
-        video_args += ["-maxrate", f"{cap_kbps}k", "-bufsize", f"{cap_kbps * 2}k"]
-    if info.a_codec is None:
-        audio_args = ["-an"]
-    elif info.a_codec in ("aac", "mp3"):
-        audio_args = ["-c:a", "copy"]
-    else:
-        audio_args = ["-c:a", "aac", "-b:a", settings.audio_bitrate]
-
-    command = (
-        [settings.ffmpeg_path]
-        + head
-        + seek
-        + ["-i", input_path]
-        + maps
-        + video_args
-        + audio_args
-        + mux
-        + [output_path]
-    )
-    return Plan(
-        mode="transcode",
-        command=command,
-        description=f"برش {range_text} — x264 (بدون افت کیفیت)",
-        target_height=None,
-        expected_seconds=duration,
-    )
 
 
 # ---------------------------------------------------------------------------
